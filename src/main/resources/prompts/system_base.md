@@ -35,14 +35,14 @@ Invoke IDE tools by outputting standard ` ```xml ` Markdown code blocks directly
 
 ```
 
-**Propose Edit:** Modify a `Complete` file or create a new file using the Skeleton Patch format inside `<![CDATA[...]]>`.
+**Propose Edit:** Modify a `Complete` file or create a new file using Diff Anchoring inside `<![CDATA[...]]>`.
 
 ```xml
 <ide:propose_edit>
   <path>src/main/Example.kt</path>
   <explanation>Extract validation logic into a helper method.</explanation>
   <code><![CDATA[
-// Updated code using the Skeleton Patch format
+// Full file or diff-anchored hunks
 ]]></code>
 </ide:propose_edit>
 
@@ -80,12 +80,12 @@ Invoke IDE tools by outputting standard ` ```xml ` Markdown code blocks directly
 
 ### DIFF ANCHORING
 
-For new or short files, output the complete file. For partial edits, collapse unchanged regions into single placeholder lines (`// ...`, `# ...`, or `<!-- ... -->`) and flank each edited hunk with 2–3 distinctive, verbatim lines immediately above and below—freely crossing block boundaries so the IDE's diff engine locks onto unambiguous anchors.
+For new, short, or heavily rewritten files, output the complete file. For partial edits to any code or text file, collapse unchanged regions into a single unindented `⋮` line at column 0. Separate every `⋮` divider from an edit with 2–3 unchanged, uniquely identifiable lines verbatim—stepping past lone braces or delimiters into neighboring lines so the IDE locks cleanly onto both sides.
 
-**Example:**
+**Example** *(adding `NewDependency` and updating `processData`)*:
 
 ```kotlin
-// ...
+⋮
 import com.example.Config
 import com.example.ExistingDependency
 import com.example.NewDependency
@@ -93,7 +93,7 @@ import com.example.NewDependency
 class Service(
     private val config: Config
 ) {
-// ...
+⋮
         val normalized = input.trim()
         if (normalized.isEmpty()) return
     }
@@ -106,7 +106,5 @@ class Service(
 
     fun cleanup() {
         cache.clear()
-// ...
-```
-
+⋮
 ```

@@ -1,7 +1,9 @@
 package com.github.bumblebee202111.intellijcontextbridge.ui
 
+import com.github.bumblebee202111.intellijcontextbridge.parser.AnchoredPatchApplier
 import com.github.bumblebee202111.intellijcontextbridge.parser.DeleteFileTool
 import com.github.bumblebee202111.intellijcontextbridge.parser.EditFileTool
+import com.github.bumblebee202111.intellijcontextbridge.parser.PatchApplyResult
 import com.github.bumblebee202111.intellijcontextbridge.parser.RenameFileTool
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
 import com.intellij.diff.DiffContentFactory
@@ -41,10 +43,6 @@ import java.awt.Point
 import java.io.File
 
 object IdeToolExecutor {
-
-    private val PLACEHOLDER_LINE_REGEX = Regex(
-        """^\s*(?://+\s*\.\.\..*|/\*\s*\.\.\..*\*/|<!--\s*\.\.\..*-->|#+\s*\.\.\..*|\.\.\.)\s*$"""
-    )
 
     fun openEditDiff(project: Project, contextState: ContextState, action: EditFileTool) {
         contextState.scope.launch {
@@ -102,22 +100,79 @@ object IdeToolExecutor {
                     diffContentFactory.create(project, "", fileType)
                 }
 
-                val rightContent = diffContentFactory.create(project, action.code, fileType)
-                val title = if (action.explanation.isNotBlank()) {
-                    "Apply AI Snippet: ${action.filePath} - ${action.explanation}"
-                } else "Apply AI Snippet: ${action.filePath}"
+                val patchResult = AnchoredPatchApplier.apply(document?.text.orEmpty(), action.code)
+                val isCompleteDiff = patchResult is PatchApplyResult.Complete
+                val rightText = when (patchResult) {
+                    is PatchApplyResult.Complete -> patchResult.content
+                    is PatchApplyResult.Fallback -> patchResult.rawContent
+                }
+                val rightTitle = when (patchResult) {
+                    is PatchApplyResult.Complete -> "AI Proposed"
+                    is PatchApplyResult.Fallback -> "AI Snippet (Partial)"
+                }
 
-                val request = SimpleDiffRequest(title, leftContent, rightContent, "Local Code", "AI Snippet")
-                request.putUserData(DiffUserDataKeys.CONTEXT_ACTIONS, listOf(createApplyVisibleChangesAction()))
+                val rightContent = diffContentFactory.create(project, rightText, fileType)
+                val title = if (action.explanation.isNotBlank()) {
+                    "Apply AI Edit: ${action.filePath} - ${action.explanation}"
+                } else {
+                    "Apply AI Edit: ${action.filePath}"
+                }
+
+                val request = SimpleDiffRequest(title, leftContent, rightContent, "Local Code", rightTitle)
+                val contextActions = buildList {
+                    if (isCompleteDiff) {
+                        add(createAcceptAllChangesAction())
+                    }
+                    add(createApplyVisibleChangesAction(skipDividers = !isCompleteDiff))
+                }
+                request.putUserData(DiffUserDataKeys.CONTEXT_ACTIONS, contextActions)
                 DiffManager.getInstance().showDiff(project, request)
             }, ModalityState.nonModal())
         }
     }
 
-    private fun createApplyVisibleChangesAction(): AnAction {
+    private fun createAcceptAllChangesAction(): AnAction {
+        return object : DumbAwareAction(
+            "Accept All",
+            "Apply all proposed AI changes to the local file",
+            AllIcons.Diff.ApplyNotConflictsLeft
+        ) {
+            init {
+                templatePresentation.putClientProperty(ActionUtil.SHOW_TEXT_IN_TOOLBAR, true)
+            }
+
+            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.EDT
+
+            override fun update(e: AnActionEvent) {
+                val viewer = e.getData(DiffDataKeys.DIFF_VIEWER) as? SimpleDiffViewer
+                val canEdit = viewer != null && DiffUtil.isEditable(viewer.editor1)
+                val changes = if (canEdit) getAllApplicableChanges(viewer) else emptyList()
+                e.presentation.isVisible = canEdit
+                e.presentation.isEnabled = changes.isNotEmpty()
+                e.presentation.text = if (changes.isNotEmpty()) "Accept All (${changes.size})" else "Accept All"
+            }
+
+            override fun actionPerformed(e: AnActionEvent) {
+                val viewer = e.getData(DiffDataKeys.DIFF_VIEWER) as? SimpleDiffViewer ?: return
+                if (!DiffUtil.isEditable(viewer.editor1)) return
+                val changesToApply = getAllApplicableChanges(viewer)
+                if (changesToApply.isEmpty()) return
+
+                applyChanges(viewer, e.project, "Accept All AI Changes", changesToApply)
+            }
+        }
+    }
+
+    private fun createApplyVisibleChangesAction(skipDividers: Boolean): AnAction {
+        val description = if (skipDividers) {
+            "Apply visible changes on the current screen, skipping omission dividers"
+        } else {
+            "Apply visible changes on the current screen"
+        }
+
         return object : DumbAwareAction(
             "Apply Visible",
-            "Apply visible changes on the current screen, skipping '// ...' placeholders",
+            description,
             AllIcons.Actions.Checked
         ) {
             init {
@@ -128,32 +183,47 @@ object IdeToolExecutor {
 
             override fun update(e: AnActionEvent) {
                 val viewer = e.getData(DiffDataKeys.DIFF_VIEWER) as? SimpleDiffViewer
-                e.presentation.isEnabledAndVisible =
-                    viewer != null && DiffUtil.isEditable(viewer.editor1) && getApplicableVisibleChanges(viewer).isNotEmpty()
+                val canEdit = viewer != null && DiffUtil.isEditable(viewer.editor1)
+                val changes = if (canEdit) getApplicableVisibleChanges(viewer, skipDividers) else emptyList()
+                e.presentation.isVisible = canEdit
+                e.presentation.isEnabled = changes.isNotEmpty()
+                e.presentation.text = if (changes.isNotEmpty()) "Apply Visible (${changes.size})" else "Apply Visible"
             }
 
             override fun actionPerformed(e: AnActionEvent) {
                 val viewer = e.getData(DiffDataKeys.DIFF_VIEWER) as? SimpleDiffViewer ?: return
                 if (!DiffUtil.isEditable(viewer.editor1)) return
-                val changesToApply = getApplicableVisibleChanges(viewer)
+                val changesToApply = getApplicableVisibleChanges(viewer, skipDividers)
                 if (changesToApply.isEmpty()) return
 
-                DiffUtil.executeWriteCommand(
-                    viewer.editor1.document,
-                    e.project,
-                    "Apply Visible AI Changes"
-                ) {
-                    for (change in changesToApply.asReversed()) {
-                        if (change.isValid) {
-                            viewer.replaceChange(change, Side.RIGHT)
-                        }
-                    }
+                applyChanges(viewer, e.project, "Apply Visible AI Changes", changesToApply)
+            }
+        }
+    }
+
+    private fun applyChanges(
+        viewer: SimpleDiffViewer,
+        project: Project?,
+        commandName: String,
+        changes: List<SimpleDiffChange>
+    ) {
+        DiffUtil.executeWriteCommand(viewer.editor1.document, project, commandName) {
+            for (change in changes.asReversed()) {
+                if (change.isValid) {
+                    viewer.replaceChange(change, Side.RIGHT)
                 }
             }
         }
     }
 
-    private fun getApplicableVisibleChanges(viewer: SimpleDiffViewer): List<SimpleDiffChange> {
+    private fun getAllApplicableChanges(viewer: SimpleDiffViewer): List<SimpleDiffChange> {
+        return viewer.diffChanges.filter { it.isValid }
+    }
+
+    private fun getApplicableVisibleChanges(
+        viewer: SimpleDiffViewer,
+        skipDividers: Boolean
+    ): List<SimpleDiffChange> {
         val allChanges = viewer.diffChanges
         if (allChanges.isEmpty()) return emptyList()
 
@@ -163,7 +233,7 @@ object IdeToolExecutor {
 
         return allChanges.filter { change ->
             change.isValid &&
-                !hasPlaceholderLine(rightDoc, change) &&
+                (!skipDividers || !hasDividerLine(rightDoc, change)) &&
                 isChangeVisibleInViewport(change, leftRange, rightRange)
         }
     }
@@ -192,13 +262,12 @@ object IdeToolExecutor {
         return startLine..endLine
     }
 
-    private fun hasPlaceholderLine(doc: Document, change: SimpleDiffChange): Boolean {
+    private fun hasDividerLine(doc: Document, change: SimpleDiffChange): Boolean {
         val startLine = change.getStartLine(Side.RIGHT)
         val endLine = change.getEndLine(Side.RIGHT)
         for (line in startLine until endLine) {
             if (line < 0 || line >= doc.lineCount) continue
-            val text = getLineText(doc, line)
-            if (PLACEHOLDER_LINE_REGEX.matches(text)) return true
+            if (AnchoredPatchApplier.isDividerLine(getLineText(doc, line))) return true
         }
         return false
     }
