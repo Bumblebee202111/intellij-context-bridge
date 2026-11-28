@@ -511,7 +511,7 @@
                     if (appliedCommands.length > 0) {
                         wrapped += "<applied_commands>\n";
                         appliedCommands.forEach(cmd => {
-                            wrapped += `  <command name="${cmd.name}">\n    ${cmd.promptBody.trim().replace(/\n/g, '\n    ')}\n  </command>\n`;
+                            wrapped += `<command name="${cmd.name}">\n${cmd.promptBody.trim()}\n</command>\n`;
                         });
                         wrapped += "</applied_commands>\n\n";
                     }

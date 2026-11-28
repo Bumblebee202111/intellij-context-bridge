@@ -139,9 +139,10 @@ object PayloadGenerator {
             .sortedBy { it.key.path }
 
         val fileSections = mutableListOf<String>()
+        val manifestEntries = mutableListOf<String>()
 
         for ((file, level) in sortedFiles) {
-            val section = readAction {
+            val entry = readAction {
                 ProgressManager.checkCanceled()
                 if (!file.isValid) return@readAction null
                 if (file.isDirectory && file.children.isNotEmpty()) return@readAction null
@@ -171,59 +172,75 @@ object PayloadGenerator {
                     }
 
                     if (file.isDirectory) {
-                        return@readAction "### \uD83D\uDCC1 `$relativePath/` (Empty Directory)\n*(This directory is empty)*\n"
+                        return@readAction RenderedFileEntry.Manifest("- `$relativePath/` (Empty Directory)")
                     }
 
                     if (!isText) {
                         val mime = ContextCapabilityUtil.getMediaMimeType(extension)
-                        return@readAction if (level == ContextLevel.COMPLETE) {
+                        return@readAction if (level == ContextLevel.COMPLETE && mime != null) {
                             try {
-                                if (mime != null) {
-                                    val bytes = file.contentsToByteArray()
-                                    val base64 = Base64.getEncoder().encodeToString(bytes)
-                                    attachments.add(AiAttachment(file.name, mime, base64))
-                                    "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n"
-                                } else {
-                                    "### 📦 `$relativePath` (Binary File)\n*(Opaque binary file, contents excluded)*\n"
-                                }
+                                val bytes = file.contentsToByteArray()
+                                val base64 = Base64.getEncoder().encodeToString(bytes)
+                                RenderedFileEntry.Section(
+                                    markdown = "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n",
+                                    attachment = AiAttachment(file.name, mime, base64)
+                                )
                             } catch (e: Exception) {
-                                "### ❌ `$relativePath` (Error reading file: ${e.message})\n"
+                                RenderedFileEntry.Section("### ❌ `$relativePath` (Error reading file: ${e.message})\n")
                             }
                         } else if (mime != null) {
-                            "### 🖼️ `$relativePath` (Skeleton Media)\n"
+                            RenderedFileEntry.Manifest("- `$relativePath` (Skeleton Media)")
                         } else {
-                            "### 📦 `$relativePath` (Binary File)\n"
+                            RenderedFileEntry.Manifest("- `$relativePath` (Binary)")
                         }
                     }
 
                     val textContent = if (cachedHash == null) extractedText else extractTextContent(project, file, level)
                     if (level != ContextLevel.COMPLETE && textContent == null) {
-                        "### \uD83D\uDCC4 `$relativePath` (Skeleton)\n*(File exists, contents omitted in Skeleton mode)*\n"
+                        RenderedFileEntry.Manifest("- `$relativePath` (Skeleton)")
                     } else if (textContent != null) {
                         val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
-                        "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n$textContent\n```\n"
+                        val fence = fenceFor(textContent)
+                        RenderedFileEntry.Section(
+                            "### \uD83D\uDCC4 `$relativePath`$levelTag\n$fence${getMarkdownLang(extension)}\n$textContent\n$fence\n"
+                        )
                     } else {
                         null
                     }
                 } catch (e: Exception) {
                     val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
-                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n// Error reading file: ${e.message}\n```\n"
+                    RenderedFileEntry.Section(
+                        "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n// Error reading file: ${e.message}\n```\n"
+                    )
                 }
             }
 
-            if (section != null) {
-                fileSections.add(section)
+            when (entry) {
+                is RenderedFileEntry.Section -> {
+                    entry.attachment?.let { attachments.add(it) }
+                    fileSections.add(entry.markdown)
+                }
+                is RenderedFileEntry.Manifest -> manifestEntries.add(entry.line)
+                null -> Unit
             }
         }
 
         val markdownText = buildString {
             // 2. Project Context
-            if (!isCommit || fileSections.isNotEmpty()) {
+            if (fileSections.isNotEmpty() || manifestEntries.isNotEmpty()) {
                 appendLine("<project_context>")
                 appendLine()
 
                 for (section in fileSections) {
                     appendLine(section)
+                }
+
+                if (manifestEntries.isNotEmpty()) {
+                    appendLine("### Workspace Manifest (Omitted Contents)")
+                    for (entry in manifestEntries) {
+                        appendLine(entry)
+                    }
+                    appendLine()
                 }
 
                 appendLine("</project_context>")
@@ -233,9 +250,9 @@ object PayloadGenerator {
             if (appliedCommands.isNotEmpty()) {
                 appendLine("<applied_commands>")
                 for (cmd in appliedCommands) {
-                    appendLine("  <command name=\"${cmd.name}\">")
-                    appendLine("    ${cmd.promptBody.trim().replace("\n", "\n    ")}")
-                    appendLine("  </command>")
+                    appendLine("<command name=\"${cmd.name}\">")
+                    appendLine(cmd.promptBody.trim())
+                    appendLine("</command>")
                 }
                 appendLine("</applied_commands>")
                 appendLine()
@@ -262,21 +279,63 @@ object PayloadGenerator {
         )
     }
 
+    private sealed interface RenderedFileEntry {
+        data class Section(val markdown: String, val attachment: AiAttachment? = null) : RenderedFileEntry
+        data class Manifest(val line: String) : RenderedFileEntry
+    }
+
+    private fun fenceFor(content: String): String {
+        var maxRun = 0
+        var currentRun = 0
+        for (ch in content) {
+            if (ch == '`') {
+                currentRun++
+                if (currentRun > maxRun) maxRun = currentRun
+            } else {
+                currentRun = 0
+            }
+        }
+        return "`".repeat(maxOf(3, maxRun + 1))
+    }
+
     private fun getMarkdownLang(extension: String): String {
         return when (extension) {
             "kt", "kts" -> "kotlin"
             "java" -> "java"
-            "xml" -> "xml"
-            "json" -> "json"
-            "md" -> "markdown"
-            "gradle" -> "groovy"
+            "xml", "svg" -> "xml"
+            "json", "jsonc" -> "json"
+            "md", "markdown" -> "markdown"
+            "gradle", "groovy" -> "groovy"
             "yaml", "yml" -> "yaml"
-            "sh" -> "bash"
+            "toml" -> "toml"
+            "ini", "cfg", "conf", "properties" -> "properties"
+            "sh", "bash", "zsh" -> "bash"
+            "bat", "cmd" -> "bat"
+            "ps1" -> "powershell"
             "py" -> "python"
-            "js" -> "javascript"
-            "ts" -> "typescript"
+            "js", "mjs", "cjs" -> "javascript"
+            "jsx" -> "jsx"
+            "ts", "mts", "cts" -> "typescript"
+            "tsx" -> "tsx"
+            "vue" -> "vue"
             "html", "htm" -> "html"
             "css" -> "css"
+            "scss" -> "scss"
+            "sass" -> "sass"
+            "less" -> "less"
+            "sql" -> "sql"
+            "rs" -> "rust"
+            "go" -> "go"
+            "swift" -> "swift"
+            "dart" -> "dart"
+            "c", "h" -> "c"
+            "cpp", "cc", "cxx", "hpp", "hh" -> "cpp"
+            "cs" -> "csharp"
+            "rb" -> "ruby"
+            "php" -> "php"
+            "graphql", "gql" -> "graphql"
+            "proto" -> "protobuf"
+            "dockerfile" -> "dockerfile"
             else -> ""
         }
     }
