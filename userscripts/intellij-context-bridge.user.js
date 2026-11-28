@@ -32,17 +32,37 @@
     let statusPill;
     let toastTimeout = null;
     let isToastActive = false;
+    let captureResolve = null;
 
     // --- CLIPBOARD INTERCEPTORS ---
 
+    function recordInterceptedText(text) {
+        if (!win.__cbActive || !text) return;
+        win.__cbInterceptedText = text;
+        if (captureResolve) {
+            const resolve = captureResolve;
+            captureResolve = null;
+            resolve(text);
+        }
+    }
+
+    const origSelect = win.HTMLTextAreaElement.prototype.select;
+    win.HTMLTextAreaElement.prototype.select = function () {
+        if (win.__cbActive && this.value) {
+            recordInterceptedText(this.value);
+        }
+        return origSelect.apply(this, arguments);
+    };
+
     const origExec = win.document.execCommand;
-    win.document.execCommand = function (command, showUI, value) {
+    win.document.execCommand = function (command) {
         if (win.__cbActive && command.toLowerCase() === 'copy') {
             const activeEl = win.document.activeElement;
-            let text = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
+            const text = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
                 ? activeEl.value.substring(activeEl.selectionStart, activeEl.selectionEnd)
                 : win.getSelection().toString();
-            if (text) win.__cbInterceptedText = text;
+            recordInterceptedText(text);
+            if (win.__cbInterceptedText) return true;
         }
         return origExec.apply(this, arguments);
     };
@@ -51,10 +71,27 @@
         const origWriteText = win.navigator.clipboard.writeText.bind(win.navigator.clipboard);
         win.navigator.clipboard.writeText = async function (text) {
             if (win.__cbActive) {
-                win.__cbInterceptedText = text;
+                recordInterceptedText(text);
+                return;
             }
             return origWriteText(text);
         };
+
+        if (win.navigator.clipboard.write) {
+            const origWrite = win.navigator.clipboard.write.bind(win.navigator.clipboard);
+            win.navigator.clipboard.write = async function (items) {
+                if (win.__cbActive && Array.isArray(items)) {
+                    for (const item of items) {
+                        if (item.types && item.types.includes('text/plain')) {
+                            const blob = await item.getType('text/plain');
+                            recordInterceptedText(await blob.text());
+                            if (win.__cbInterceptedText) return;
+                        }
+                    }
+                }
+                return origWrite(items);
+            };
+        }
     }
 
     // --- UI HELPERS ---
@@ -194,6 +231,9 @@
 
     document.addEventListener('DOMContentLoaded', () => {
         let isProcessing = false;
+        const syncedTurns = new WeakSet();
+        let sawWebGeneration = false;
+        let pendingAutoSendTurn = null;
         initCustomStyles();
         initStatusPill();
 
@@ -292,31 +332,49 @@
                     }
                 },
                 async extractViaNativeCopy(turnElement) {
-                    const menuBtn = this.getTurnMenuButton(turnElement);
-                    if (!menuBtn) return null;
-                    menuBtn.click();
+                    for (let attempt = 0; attempt < 2; attempt++) {
+                        const staleBackdrop = document.querySelector('.cdk-overlay-backdrop');
+                        if (staleBackdrop) {
+                            staleBackdrop.click();
+                            await new Promise(r => setTimeout(r, 150));
+                        }
 
-                    const copyIcon = await AIStudioDOM.Utils.waitForElement('.cdk-overlay-container .copy-markdown-button', 3000);
-                    if (!copyIcon) {
-                        document.body.click();
-                        return null;
+                        const menuBtn = this.getTurnMenuButton(turnElement);
+                        if (!menuBtn) return null;
+                        menuBtn.click();
+
+                        const copyIcon = await AIStudioDOM.Utils.waitForElement('.cdk-overlay-container .copy-markdown-button', 3000);
+                        if (!copyIcon) {
+                            document.body.click();
+                            continue;
+                        }
+
+                        const copyBtn = copyIcon.closest('button') || copyIcon;
+                        win.__cbActive = true;
+                        win.__cbInterceptedText = null;
+
+                        const captured = new Promise((resolve) => {
+                            captureResolve = resolve;
+                            setTimeout(() => {
+                                if (captureResolve === resolve) {
+                                    captureResolve = null;
+                                    resolve(win.__cbInterceptedText);
+                                }
+                            }, 2000);
+                        });
+
+                        copyBtn.click();
+                        const text = await captured;
+                        win.__cbActive = false;
+
+                        const backdrop = document.querySelector('.cdk-overlay-backdrop');
+                        if (backdrop) backdrop.click();
+                        else document.body.click();
+
+                        if (text) return text;
+                        await new Promise(r => setTimeout(r, 300));
                     }
-
-                    const copyBtn = copyIcon.closest('button');
-
-                    win.__cbActive = true;
-                    win.__cbInterceptedText = null;
-
-                    copyBtn.click();
-
-                    await new Promise(r => setTimeout(r, 300));
-                    win.__cbActive = false;
-
-                    const backdrop = document.querySelector('.cdk-overlay-backdrop');
-                    if (backdrop) backdrop.click();
-                    else document.body.click();
-
-                    return win.__cbInterceptedText;
+                    return null;
                 }
             },
             Controls: {
@@ -438,6 +496,17 @@
                     const btn = document.querySelector('ms-run-button button');
                     if (!btn) return false;
                     return btn.querySelector('.spin') !== null || btn.textContent.includes('Stop');
+                },
+                async waitForRunButtonReady(timeout = 15000) {
+                    const deadline = Date.now() + timeout;
+                    while (Date.now() < deadline) {
+                        const btn = document.querySelector('ms-run-button button');
+                        if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
+                            return btn;
+                        }
+                        await new Promise(r => setTimeout(r, 150));
+                    }
+                    return document.querySelector('ms-run-button button');
                 },
                 getPromptArea() {
                     return document.querySelector('textarea[formcontrolname="promptText"], textarea[aria-label="Enter a prompt"]');
@@ -912,9 +981,39 @@
                         const currentTitle = AIStudioDOM.Chat.getTitle();
                         const currentPathname = window.location.pathname;
                         if (currentTitle !== lastTitle || currentPathname !== lastPathname) {
+                            const promotedNewChat = (lastPathname === '/' || lastPathname.endsWith('/new_chat')) &&
+                                currentPathname.startsWith('/prompts/') && !currentPathname.endsWith('/new_chat');
+                            if (currentPathname !== lastPathname && !promotedNewChat) {
+                                sawWebGeneration = false;
+                                pendingAutoSendTurn = null;
+                            }
                             lastTitle = currentTitle;
                             lastPathname = currentPathname;
                             onNavigationChanged(currentPathname, currentTitle);
+                        }
+
+                        if (!isProcessing) {
+                            if (AIStudioDOM.Input.isGenerating()) {
+                                sawWebGeneration = true;
+                                const turns = document.querySelectorAll('.chat-turn-container.model');
+                                const activeTurn = turns[turns.length - 1];
+                                if (activeTurn && !activeTurn.querySelector('button[aria-label="Good response"]')) {
+                                    syncedTurns.delete(activeTurn);
+                                }
+                            } else if (sawWebGeneration && win.__cbIsBridgeChat && win.__cbIsBound) {
+                                const turns = document.querySelectorAll('.chat-turn-container.model');
+                                const lastTurn = turns[turns.length - 1];
+                                if (lastTurn &&
+                                    !syncedTurns.has(lastTurn) &&
+                                    lastTurn.querySelector('button[aria-label="Good response"]') &&
+                                    !lastTurn.querySelector('ms-chat-loading-indicator')) {
+                                    sawWebGeneration = false;
+                                    isProcessing = true;
+                                    autoSyncTurn(lastTurn).finally(() => {
+                                        isProcessing = false;
+                                    });
+                                }
+                            }
                         }
                     }, 1000);
 
@@ -1205,6 +1304,8 @@
 
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.altKey)) {
                     AIStudioDOM.Input.interceptAndWrap(textarea);
+                    markCompletedTurnsSynced();
+                    sawWebGeneration = true;
                 }
             }
         }, true);
@@ -1216,10 +1317,58 @@
             if (btn && !AIStudioDOM.Input.isGenerating()) {
                 const textarea = AIStudioDOM.Input.getPromptArea();
                 if (textarea) AIStudioDOM.Input.interceptAndWrap(textarea);
+                markCompletedTurnsSynced();
+                sawWebGeneration = true;
             }
         }, true);
 
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && pendingAutoSendTurn && !isProcessing) {
+                const turn = pendingAutoSendTurn;
+                pendingAutoSendTurn = null;
+                isProcessing = true;
+                setTimeout(() => {
+                    autoSyncTurn(turn).finally(() => {
+                        isProcessing = false;
+                    });
+                }, 200);
+            }
+        });
+
         // --- AUTOMATED GENERATION PIPELINES ---
+
+        function markCompletedTurnsSynced() {
+            document.querySelectorAll('.chat-turn-container.model').forEach(turn => {
+                if (turn.querySelector('button[aria-label="Good response"]')) {
+                    syncedTurns.add(turn);
+                }
+            });
+        }
+
+        async function autoSyncTurn(turnElement) {
+            if (!turnElement || !turnElement.isConnected || !win.__cbIsBound) return false;
+            syncedTurns.add(turnElement);
+            pendingAutoSendTurn = null;
+
+            turnElement.scrollIntoView({behavior: 'auto', block: 'end'});
+            showToast('⏳ Syncing to IDE...', 'var(--color-v3-accent-1)', 0);
+
+            const text = await AIStudioDOM.Chat.extractViaNativeCopy(turnElement);
+            if (text) {
+                sendToIde(text);
+                showToast('✅ Generation Complete & Synced', 'var(--color-v3-accent-4)', 3000);
+                return true;
+            }
+
+            if (document.visibilityState === 'hidden') {
+                syncedTurns.delete(turnElement);
+                pendingAutoSendTurn = turnElement;
+                showToast('⏸️ Waiting for tab visibility to sync...', 'var(--color-v3-accent-1)', 0);
+            } else {
+                showToast('⚠️ Generation Complete (Auto-sync failed)', 'var(--color-v3-accent-1)', 3000);
+            }
+            return false;
+        }
 
         async function submitAndMonitorGeneration(promptText, options) {
             const textarea = AIStudioDOM.Input.getPromptArea();
@@ -1240,7 +1389,7 @@
                     return;
                 }
 
-                const runBtn = await AIStudioDOM.Utils.waitForElement('ms-run-button button');
+                const runBtn = await AIStudioDOM.Input.waitForRunButtonReady(15000);
                 if (!runBtn) {
                     if (options.onAbort) await options.onAbort();
                     clearIndefiniteToast();
@@ -1255,44 +1404,49 @@
                 showToast(options.generatingToast, 'var(--color-v3-accent-1)', 0);
                 let hasSeenGenerating = false;
                 let startupTicks = 0;
+                let settleTicks = 0;
 
                 const checkInterval = setInterval(async () => {
                     if (AIStudioDOM.Input.isGenerating()) {
                         hasSeenGenerating = true;
+                        settleTicks = 0;
                         return;
                     }
 
                     const allModelTurns = document.querySelectorAll('.chat-turn-container.model');
-                    startupTicks++;
-                    if (!hasSeenGenerating && allModelTurns.length <= initialModelTurns && startupTicks < 6) {
+                    const hasNewTurn = allModelTurns.length > initialModelTurns;
+                    const lastTurn = hasNewTurn ? allModelTurns[allModelTurns.length - 1] : null;
+                    const isTurnReady = lastTurn !== null &&
+                        lastTurn.querySelector('button[aria-label="Good response"]') !== null &&
+                        lastTurn.querySelector('ms-chat-loading-indicator') === null;
+
+                    if (!hasSeenGenerating && !hasNewTurn && startupTicks++ < 30) {
+                        return;
+                    }
+                    if (!isTurnReady && settleTicks++ < 8) {
                         return;
                     }
 
                     clearInterval(checkInterval);
 
                     try {
-                        await new Promise(r => setTimeout(r, 300));
                         const scrollBtn = document.querySelector('.scroll-to-bottom');
                         if (scrollBtn) scrollBtn.click();
 
-                        const finalModelTurns = document.querySelectorAll('.chat-turn-container.model');
-                        if (finalModelTurns.length > initialModelTurns) {
-                            const lastTurn = finalModelTurns[finalModelTurns.length - 1];
+                        if (isTurnReady) {
+                            syncedTurns.add(lastTurn);
                             lastTurn.scrollIntoView({behavior: 'auto', block: 'end'});
-                            await new Promise(r => setTimeout(r, 200));
-
-                            const hasThumbUp = lastTurn.querySelector('button[aria-label="Good response"]') !== null;
-                            if (hasThumbUp) {
-                                showToast(options.extractingToast, 'var(--color-v3-accent-1)', 0);
-                                const text = await AIStudioDOM.Chat.extractViaNativeCopy(lastTurn);
-                                if (text) {
-                                    sendToIde(text);
-                                    showToast(options.successToast, 'var(--color-v3-accent-4)', 3000);
-                                } else {
-                                    showToast(options.extractFailedToast, options.extractFailedColor || 'var(--color-v3-accent-1)', 3000);
-                                }
+                            showToast(options.extractingToast, 'var(--color-v3-accent-1)', 0);
+                            const text = await AIStudioDOM.Chat.extractViaNativeCopy(lastTurn);
+                            if (text) {
+                                sendToIde(text);
+                                showToast(options.successToast, 'var(--color-v3-accent-4)', 3000);
+                            } else if (!options.onCleanup && document.visibilityState === 'hidden') {
+                                syncedTurns.delete(lastTurn);
+                                pendingAutoSendTurn = lastTurn;
+                                showToast('⏸️ Waiting for tab visibility to sync...', 'var(--color-v3-accent-1)', 0);
                             } else {
-                                showToast(options.stoppedToast, 'var(--color-v3-accent-1)', 3000);
+                                showToast(options.extractFailedToast, options.extractFailedColor || 'var(--color-v3-accent-1)', 3000);
                             }
                         } else {
                             showToast(options.stoppedToast, 'var(--color-v3-accent-1)', 3000);
@@ -1303,7 +1457,9 @@
                             await options.onCleanup(addedTurns);
                         }
                     } finally {
-                        clearIndefiniteToast();
+                        if (!pendingAutoSendTurn) {
+                            clearIndefiniteToast();
+                        }
                         isProcessing = false;
                     }
                 }, 500);
@@ -1393,7 +1549,7 @@
                 showToast(`📎 Attaching ${payloadObj.attachments.length} files...`, 'var(--color-v3-accent-1)', 0);
                 const files = payloadObj.attachments.map(att => AIStudioDOM.Utils.base64ToFile(att.base64Data, att.mimeType, att.name));
                 AIStudioDOM.Utils.simulateFileDrop(files);
-                await new Promise(r => setTimeout(r, 2000));
+                await new Promise(r => setTimeout(r, 1000));
             }
 
             await submitAndMonitorGeneration(payloadObj.text, {

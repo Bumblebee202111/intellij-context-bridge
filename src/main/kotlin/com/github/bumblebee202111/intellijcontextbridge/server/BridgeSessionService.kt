@@ -194,7 +194,9 @@ class BridgeSessionService(private val project: Project) : Disposable {
                 notifyStateChanged()
             }
         } else if (tab.id == activeTabId) {
-            if (tab.pathname == activeTabPathname) {
+            val promotedNewChat = isUnsavedChat(activeTabPathname, state.boundTabTitle) &&
+                tab.pathname.startsWith("/prompts/") && !tab.pathname.endsWith("/new_chat")
+            if (tab.pathname == activeTabPathname || promotedNewChat) {
                 changeBinding(tab.id, tab.pathname, tab.title)
             } else {
                 changeBinding(null, "", "")
@@ -204,6 +206,13 @@ class BridgeSessionService(private val project: Project) : Disposable {
         if (commandRegistry.isLoaded) {
             sendCommandsToTab(tab.id, commandRegistry.getCommands())
         }
+    }
+
+    private fun isUnsavedChat(pathname: String?, title: String): Boolean {
+        return pathname.isNullOrEmpty() ||
+            pathname == "/" ||
+            pathname.endsWith("/new_chat") ||
+            title in setOf("Playground", "New Chat", "Untitled prompt")
     }
 
     private fun handleCommandsChanged(commands: List<SlashCommand>) {
