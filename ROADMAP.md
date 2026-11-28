@@ -3,13 +3,14 @@
 *Note: This project evolves organically through active dogfooding. This document serves as an idea backlog rather than a strict sequential plan.*
 
 ## Completed Milestones
-- Core Context Tree UI, `.aicontext` Routing, & Session Deduplication
+- Core Context Tree UI, `.aicontext` Routing, Lazy Excluded Directories, & Session Deduplication
 - Multi-Language AST Skeleton & Graph Extractors (Kotlin, Java, JS, TS, Vue) with Cross-IDE Support
 - Proactive Context Suggestion Engine (Editor/Git/Mention Seeds, IDF Scoring, Per-Seed Caching)
+- `Staged Context`, External Context Mounting, & Local Antigravity MCP Integration (`/mcp`)
 - Inline `@` File/Folder Mentions & Stackable `/` Slash Commands with Dynamic Variables
-- Unified Intent Architecture (`ASK` vs `EDIT`) & Resilient `ide:` XML/CDATA Tool Protocol
-- Unified Context/Chat Workspace, `AgentTool` Cards, Side-by-Side Diffs, & Native Refactoring
-- Multi-Project WebSocket Bridge, Polite AI Studio Coexistence, Per-Model Memory, & Diagnostic Bridge
+- Unified Intent Architecture (`ASK` vs `EDIT`), Dynamic Fencing, & CDATA-Aware `ide:` Tool Protocol
+- Anchor-Based Full-File Diff Reconstruction (`⋮` Dividers), Dynamic `Accept All` / `Apply Visible`, & Native Refactoring
+- Multi-Project WebSocket Bridge, Polite AI Studio Coexistence, Unfocused/Web-Turn Auto-Sync, Per-Model Memory, & Diagnostic Bridge
 - Ephemeral AI Commit Generation Workflow with Snapshot Restoration
 
 ## Upcoming Focus

@@ -6,15 +6,18 @@
 
 ## [Unreleased]
 ### Core Capabilities Implemented
-- **External Context Support**: Attach and persist files and directories outside the project via native file chooser, drag-and-drop, or clipboard paste with full tree toggling, `@` mentions, and `read_file` support.
+- **Anchor-Based Diff Reconstruction & Dynamic `Accept All`**: Universal column-0 `⋮` diff dividers, conservative full-file diff reconstruction with raw-partial fallback, and dynamic `Accept All (N)` / `Apply Visible (N)` actions in `DiffManager`.
+- **Resilient Request/Response Formatting**: Dynamic Markdown fences preventing backtick collisions, compact manifests for omitted non-code/binary files, flush command bodies, and a CDATA-aware XML tool scanner preserving indentation and CDATA splits.
+- **Unfocused & Unified Response Auto-Sync**: Focus-independent clipboard interception without clobbering the OS clipboard, automatic response syncing for IDE-sent, web-typed, and regenerated turns, hidden-tab visibility retry, and unsaved new-chat binding promotion.
+- **Staged Context & Local MCP Endpoint (`/mcp`)**: Unified `Staged Context` tree section fed by AI read requests, file/path paste, drag-and-drop, and a stateless local MCP Streamable HTTP tool (`stage_context_files`) for external scouting agents.
+- **External Context & Lazy Excluded Directories**: Attach and persist external files/folders with automatic enclosing project-root detection, lazy expansion of excluded/ignored directories, `@` mentions, and `read_file` support.
 - **Explicit `@` Context Mentions**: Inline `@` file/folder auto-completion in the prompt composer with automatic promotion to `Complete` context.
 - **Granular Read Actions & Graph Caching**: Off-EDT tree rendering, yielding `readAction` coroutines, and per-seed PSI graph caching by `modificationStamp`.
 - **Cross-IDE & Multi-Language Support**: Optional plugin dependencies and AST Skeleton/Graph extractors for Kotlin, Java, JavaScript, TypeScript, and Vue.
 - **Polite Userscript & Per-Model Memory**: Implicit Bridge chat detection via System Instructions, persistent per-model parameter memory, and exact state snapshot restoration.
 - **Diagnostic Bridge**: Two-way IDE-to-userscript telemetry to verify background DOM automation health under browser throttling.
 - **Slash Commands & Meta-Commands**: Stackable `/aicontext`, `/plan`, `/lore`, `/commit`, `/cmd`, and targeted `/review-*` macros with `.contextbridge/commands/` shadowing and `{{vcs_diff}}` interpolation.
-- **Resilient Tool Protocol**: Unified `AgentTool` hierarchy using namespaced `ide:` XML blocks inside Markdown code blocks and `<![CDATA[...]]>` payloads, paired with context-anchored diff hunks.
-- **Unified Context & Chat Workspace**: Switchable Project-style context tree and chronological chat timeline with persistent prompt composer and inline tool cards (`read_file`, `propose_edit` via native `DiffManager`, `rename_file`, `delete_file`, and `fill_commit_message`).
+- **Unified Context & Chat Workspace**: Switchable Project-style context tree and chronological chat timeline with persistent prompt composer and inline tool cards (`read_file`, `propose_edit`, `rename_file`, `delete_file`, and `fill_commit_message`).
 - **Ephemeral Commit Workflow**: One-click AI commit message generation from VCS panels with transient model configuration, chat cleanup, and downward Swing input injection.
 - **Proactive Context Suggestions**: Background suggestion staging tree driven by active tabs, Git changes, `@` mentions, and IDF-weighted PSI usage searches with smart cache omission.
 - **Session History & Deduplication**: Persistent turn timeline with turn edit/undo support and hash-based payload deduplication.
