@@ -13,6 +13,8 @@ import com.github.bumblebee202111.intellijcontextbridge.state.ModelTurn
 import com.github.bumblebee202111.intellijcontextbridge.state.UserTurn
 import com.github.bumblebee202111.intellijcontextbridge.vcs.CommitBridgeService
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.project.Project
@@ -76,7 +78,9 @@ class ChatTimelinePanel(
     private val contextState = project.service<ContextState>()
     private val dateFormat = SimpleDateFormat("HH:mm:ss")
 
-    private val viewedEditTools = mutableSetOf<String>()
+    private val editStatuses = mutableMapOf<String, EditApplyStatus>()
+    private val editActionButtons = mutableMapOf<String, JButton>()
+    private val turnReviewUpdaters = mutableMapOf<String, () -> Unit>()
     private val expandedContextTurns = mutableSetOf<String>()
     private val rawModeTurns = mutableSetOf<String>()
 
@@ -101,6 +105,8 @@ class ChatTimelinePanel(
         val state = contextState.getState()
         val userTurns = state.turns.toList()
         val modelTurns = state.modelTurns.toList()
+        editActionButtons.clear()
+        turnReviewUpdaters.clear()
         timelineContainer.removeAll()
 
         if (userTurns.isEmpty() && modelTurns.isEmpty()) {
@@ -315,6 +321,7 @@ class ChatTimelinePanel(
             }
 
             val deleteLink = ActionLink("Delete") {
+                clearTurnEditState(turn.id)
                 contextState.removeModelTurn(turn.id)
                 refresh(scrollToBottom = false)
             }.apply {
@@ -349,10 +356,34 @@ class ChatTimelinePanel(
             card.add(buildReadToolCard(allPaths, combinedReason))
         }
 
+        val editItems = tools.mapIndexedNotNull { toolIdx, tool ->
+            if (tool is EditFileTool) {
+                EditReviewItem(key = "${turn.id}:$toolIdx:${tool.filePath}", tool = tool)
+            } else {
+                null
+            }
+        }
+        val editIndexByToolIdx = buildMap {
+            var editIdx = 0
+            tools.forEachIndexed { toolIdx, tool ->
+                if (tool is EditFileTool) {
+                    put(toolIdx, editIdx++)
+                }
+            }
+        }
+        var reviewAllAdded = false
+
         for ((toolIdx, tool) in tools.withIndex()) {
             when (tool) {
                 is ReadFileTool -> Unit
-                is EditFileTool -> card.add(buildEditToolCard(turn.id, toolIdx, tool))
+                is EditFileTool -> {
+                    if (!reviewAllAdded && editItems.size > 1) {
+                        card.add(buildReviewAllCard(turn.id, editItems))
+                        reviewAllAdded = true
+                    }
+                    val editIdx = editIndexByToolIdx.getValue(toolIdx)
+                    card.add(buildEditToolCard(turn.id, editItems, editIdx))
+                }
                 is DeleteFileTool -> card.add(buildDeleteToolCard(tool))
                 is RenameFileTool -> card.add(buildRenameToolCard(tool))
                 is FillCommitMessageTool -> card.add(buildCommitToolCard(tool))
@@ -409,19 +440,70 @@ class ChatTimelinePanel(
         return box
     }
 
-    private fun buildEditToolCard(turnId: String, toolIdx: Int, tool: EditFileTool): JComponent {
-        val toolKey = "$turnId:$toolIdx:${tool.filePath}"
-        val isViewed = viewedEditTools.contains(toolKey)
+    private fun buildReviewAllCard(turnId: String, editItems: List<EditReviewItem>): JComponent {
+        val box = createToolCardContainer()
+        val topRow = JPanel(BorderLayout(JBUI.scale(6), 0)).apply { isOpaque = false }
+
+        val titleLabel = JBLabel("${editItems.size} file edits", AllIcons.Actions.Diff, JBLabel.LEFT).apply {
+            font = JBFont.regular().asBold()
+        }
+
+        val reviewAllBtn = JButton().apply {
+            putClientProperty("JButton.buttonType", "defaultButton")
+            addActionListener {
+                val startIndex = editItems.indexOfFirst {
+                    (editStatuses[it.key] ?: EditApplyStatus.PENDING) != EditApplyStatus.APPLIED
+                }.takeIf { it >= 0 } ?: 0
+                openTurnEditChain(turnId, editItems, startIndex)
+            }
+        }
+
+        fun updateSummary() {
+            val appliedCount = editItems.count { editStatuses[it.key] == EditApplyStatus.APPLIED }
+            when {
+                appliedCount == 0 -> {
+                    reviewAllBtn.text = "Review All (${editItems.size})"
+                    reviewAllBtn.foreground = JBUI.CurrentTheme.Label.foreground()
+                }
+                appliedCount == editItems.size -> {
+                    reviewAllBtn.text = "✓ All Applied ($appliedCount/${editItems.size})"
+                    reviewAllBtn.foreground = JBColor(0x2E7D32, 0x81C784)
+                }
+                else -> {
+                    reviewAllBtn.text = "Review All ($appliedCount/${editItems.size} applied)"
+                    reviewAllBtn.foreground = JBUI.CurrentTheme.Label.foreground()
+                }
+            }
+        }
+
+        updateSummary()
+        turnReviewUpdaters[turnId] = ::updateSummary
+
+        topRow.add(titleLabel, BorderLayout.CENTER)
+        topRow.add(reviewAllBtn, BorderLayout.EAST)
+        box.add(topRow)
+
+        return box
+    }
+
+    private fun buildEditToolCard(
+        turnId: String,
+        editItems: List<EditReviewItem>,
+        editIndex: Int
+    ): JComponent {
+        val item = editItems[editIndex]
+        val tool = item.tool
+        val status = editStatuses[item.key] ?: EditApplyStatus.PENDING
         val fileName = File(tool.filePath).name
         val fileTypeIcon = FileTypeManager.getInstance().getFileTypeByFileName(fileName).icon ?: AllIcons.Actions.Edit
 
-        val diffBtn = JButton(if (isViewed) "✓ Diff Opened" else "Open Diff", AllIcons.Actions.Diff).apply {
+        val diffBtn = JButton(AllIcons.Actions.Diff).apply {
             addActionListener {
-                viewedEditTools.add(toolKey)
-                text = "✓ Diff Opened"
-                IdeToolExecutor.openEditDiff(project, contextState, tool)
+                openTurnEditChain(turnId, editItems, editIndex)
             }
         }
+        applyEditButtonState(diffBtn, status)
+        editActionButtons[item.key] = diffBtn
 
         return buildActionToolCard(
             title = tool.filePath,
@@ -429,6 +511,59 @@ class ChatTimelinePanel(
             button = diffBtn,
             details = tool.explanation
         )
+    }
+
+    private fun openTurnEditChain(turnId: String, editItems: List<EditReviewItem>, initialIndex: Int) {
+        IdeToolExecutor.openEditDiffChain(
+            project = project,
+            contextState = contextState,
+            turnId = turnId,
+            items = editItems,
+            initialIndex = initialIndex,
+            onStatusChanged = { key, status ->
+                ApplicationManager.getApplication().invokeLater({
+                    if (!project.isDisposed) {
+                        updateEditStatus(turnId, key, status)
+                    }
+                }, ModalityState.any())
+            }
+        )
+    }
+
+    private fun updateEditStatus(turnId: String, toolKey: String, status: EditApplyStatus) {
+        val current = editStatuses[toolKey] ?: EditApplyStatus.PENDING
+        if (status.ordinal <= current.ordinal) return
+        editStatuses[toolKey] = status
+        editActionButtons[toolKey]?.let { applyEditButtonState(it, status) }
+        turnReviewUpdaters[turnId]?.invoke()
+    }
+
+    private fun clearTurnEditState(turnId: String) {
+        val prefix = "$turnId:"
+        editStatuses.keys.removeIf { it.startsWith(prefix) }
+        editActionButtons.keys.removeIf { it.startsWith(prefix) }
+        turnReviewUpdaters.remove(turnId)
+    }
+
+    private fun applyEditButtonState(button: JButton, status: EditApplyStatus) {
+        when (status) {
+            EditApplyStatus.PENDING -> {
+                button.text = "Open Diff"
+                button.foreground = JBUI.CurrentTheme.Label.foreground()
+            }
+            EditApplyStatus.VIEWED -> {
+                button.text = "Opened"
+                button.foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
+            }
+            EditApplyStatus.PARTIAL -> {
+                button.text = "◐ Partial"
+                button.foreground = JBColor(0xB26A00, 0xFFB74D)
+            }
+            EditApplyStatus.APPLIED -> {
+                button.text = "✓ Applied"
+                button.foreground = JBColor(0x2E7D32, 0x81C784)
+            }
+        }
     }
 
     private fun buildDeleteToolCard(tool: DeleteFileTool): JComponent {
