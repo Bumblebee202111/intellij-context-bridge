@@ -102,6 +102,8 @@ class ContextState(
     val stagedFiles: MutableSet<VirtualFile> = ConcurrentHashMap.newKeySet()
 
     private val contextChangeListeners = CopyOnWriteArrayList<() -> Unit>()
+    private val promptInsertListeners = CopyOnWriteArrayList<(String) -> Unit>()
+    private val pendingPromptInsertions = CopyOnWriteArrayList<String>()
 
     // Transient cache to prevent re-hashing unmodified files during UI renders
     private val hashCache = ConcurrentHashMap<VirtualFile, HashCacheEntry>()
@@ -174,6 +176,25 @@ class ContextState(
         contextChangeListeners.forEach { it() }
     }
 
+    fun addPromptInsertListener(parentDisposable: Disposable, listener: (String) -> Unit) {
+        promptInsertListeners.add(listener)
+        Disposer.register(parentDisposable) { promptInsertListeners.remove(listener) }
+        if (pendingPromptInsertions.isNotEmpty()) {
+            val queued = pendingPromptInsertions.toList()
+            pendingPromptInsertions.clear()
+            queued.forEach(listener)
+        }
+    }
+
+    fun requestPromptInsert(text: String) {
+        if (text.isEmpty()) return
+        if (promptInsertListeners.isEmpty()) {
+            pendingPromptInsertions.add(text)
+        } else {
+            promptInsertListeners.forEach { it(text) }
+        }
+    }
+
     fun getLevel(file: VirtualFile): ContextLevel {
         return fileStates[file] ?: ContextLevel.NONE
     }
@@ -185,6 +206,22 @@ class ContextState(
         } else {
             file.path
         }
+    }
+
+    fun getMentionPath(file: VirtualFile): String {
+        val projectDir = project.guessProjectDir()
+        if (projectDir != null) {
+            VfsUtilCore.getRelativePath(file, projectDir)?.let { return it }
+        }
+        for (extRoot in externalRoots) {
+            if (!extRoot.isValid || !extRoot.isDirectory) continue
+            val subPath = VfsUtilCore.getRelativePath(file, extRoot) ?: continue
+            val candidate = "${extRoot.name}/$subPath"
+            if (projectDir?.findFileByRelativePath(candidate) == null) {
+                return candidate
+            }
+        }
+        return file.path
     }
 
     fun resolveFile(path: String): VirtualFile? {

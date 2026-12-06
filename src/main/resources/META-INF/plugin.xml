@@ -36,5 +36,14 @@
                 icon="AllIcons.Actions.Commit">
             <add-to-group group-id="Vcs.MessageActionGroup" anchor="first"/>
         </action>
+        <action id="ContextBridge.AddSelectionToContextBridge"
+                class="com.github.bumblebee202111.intellijcontextbridge.ui.AddSelectionToContextBridgeAction"
+                text="Add Selection to Context Bridge"
+                description="Mention the selected lines or file in Context Bridge"
+                icon="AllIcons.General.Add">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+            <add-to-group group-id="ConsoleEditorPopupMenu" anchor="last"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift B"/>
+        </action>
     </actions>
 </idea-plugin>

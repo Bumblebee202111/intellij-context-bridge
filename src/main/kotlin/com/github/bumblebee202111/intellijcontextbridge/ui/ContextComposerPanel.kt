@@ -21,6 +21,7 @@ import com.intellij.openapi.actionSystem.ToggleAction
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.application.readAction
+import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
@@ -34,6 +35,7 @@ import com.intellij.openapi.ui.ComboBox
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.wm.IdeFocusManager
 import com.intellij.ui.IdeBorderFactory
 import com.intellij.ui.JBSplitter
 import com.intellij.ui.TextFieldWithAutoCompletion
@@ -53,6 +55,7 @@ import java.awt.event.KeyEvent
 import java.text.SimpleDateFormat
 import java.util.Date
 import javax.swing.*
+import kotlin.collections.get
 
 class ContextComposerPanel(private val project: Project) : Disposable {
     companion object {
@@ -181,6 +184,17 @@ class ContextComposerPanel(private val project: Project) : Disposable {
                 refreshUi(vfsStructureChanged = true, forceMainRebuild = true)
             }, ModalityState.nonModal())
         }
+        contextState.addPromptInsertListener(this) { text ->
+            if (ApplicationManager.getApplication().isDispatchThread) {
+                insertIntoPrompt(text)
+            } else {
+                ApplicationManager.getApplication().invokeLater({
+                    if (!project.isDisposed) {
+                        insertIntoPrompt(text)
+                    }
+                }, ModalityState.nonModal())
+            }
+        }
         commandRegistry.addChangeListener(this) {
             ApplicationManager.getApplication().invokeLater({
                 promptCompletionProvider.refreshItems()
@@ -293,6 +307,56 @@ class ContextComposerPanel(private val project: Project) : Disposable {
             ApplicationManager.getApplication().invokeLater({
                 refreshUi()
             }, ModalityState.nonModal())
+        }
+    }
+
+    private fun insertIntoPrompt(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+
+        val isMultiline = trimmed.contains('\n')
+        val editor = promptArea.editor
+        if (editor != null) {
+            val document = editor.document
+            val caretOffset = editor.caretModel.offset.coerceIn(0, document.textLength)
+            val existingText = document.text
+            val prefix = when {
+                caretOffset == 0 -> ""
+                isMultiline -> when {
+                    existingText.substring(0, caretOffset).endsWith("\n\n") -> ""
+                    existingText[caretOffset - 1] == '\n' -> "\n"
+                    else -> "\n\n"
+                }
+                existingText[caretOffset - 1].isWhitespace() -> ""
+                else -> " "
+            }
+            val suffix = when {
+                isMultiline -> if (caretOffset < document.textLength && existingText[caretOffset] == '\n') "\n" else "\n\n"
+                caretOffset < document.textLength && existingText[caretOffset].isWhitespace() -> ""
+                else -> " "
+            }
+            val insertion = "$prefix$trimmed$suffix"
+
+            WriteCommandAction.runWriteCommandAction(project) {
+                document.insertString(caretOffset, insertion)
+            }
+            editor.caretModel.moveToOffset(caretOffset + insertion.length)
+            IdeFocusManager.getInstance(project).requestFocus(editor.contentComponent, true)
+        } else {
+            val current = promptArea.text
+            val separator = when {
+                current.isEmpty() -> ""
+                isMultiline -> when {
+                    current.endsWith("\n\n") -> ""
+                    current.endsWith("\n") -> "\n"
+                    else -> "\n\n"
+                }
+                current.last().isWhitespace() -> ""
+                else -> " "
+            }
+            val trailing = if (isMultiline) "\n\n" else " "
+            promptArea.text = "$current$separator$trimmed$trailing"
+            IdeFocusManager.getInstance(project).requestFocus(promptArea, true)
         }
     }
 

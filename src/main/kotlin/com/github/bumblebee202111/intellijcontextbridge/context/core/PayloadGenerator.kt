@@ -20,8 +20,16 @@ import java.util.Base64
 
 object PayloadGenerator {
 
-    private val FILE_MENTION_REGEX = Regex("(?:^|\\s)@([a-zA-Z0-9_./\$-]+)")
+    private val FILE_MENTION_REGEX = Regex(
+        """(?:^|\s)@((?:[a-zA-Z]:[/\\])?[a-zA-Z0-9_./\$-]+)(?:#L(\d+)(?:-L?(\d+))?)?"""
+    )
     private val VCS_DIFF_TOKEN_REGEX = Regex("(?<!`)\\{\\{vcs_diff\\}\\}(?!`)")
+
+    private data class FocusedSelection(
+        val file: VirtualFile,
+        val startLine: Int,
+        val endLine: Int
+    )
 
     private fun loadPrompt(filename: String): String {
         return PayloadGenerator::class.java.getResourceAsStream("/prompts/$filename")
@@ -63,9 +71,13 @@ object PayloadGenerator {
         }
     }
 
+    private fun extractRawText(file: VirtualFile): String {
+        return FileDocumentManager.getInstance().getCachedDocument(file)?.text ?: VfsUtilCore.loadText(file)
+    }
+
     private fun extractTextContent(project: Project, file: VirtualFile, level: ContextLevel): String? {
         return if (level == ContextLevel.COMPLETE) {
-            FileDocumentManager.getInstance().getCachedDocument(file)?.text ?: VfsUtilCore.loadText(file)
+            extractRawText(file)
         } else {
             PsiSkeletonExtractor.extract(project, file)
         }
@@ -98,8 +110,7 @@ object PayloadGenerator {
                 cmd
             }
         }
-
-        val effectiveFileStates: Map<VirtualFile, ContextLevel> = readAction {
+        val (effectiveFileStates, focusedSelections) = readAction {
             val targetMap: MutableMap<VirtualFile, ContextLevel> = if (isCommit) {
                 mutableMapOf<VirtualFile, ContextLevel>().apply {
                     if (rawCommands.none { it.contextAction == CommandContextAction.REPLACE }) {
@@ -118,20 +129,34 @@ object PayloadGenerator {
                 }
             }
 
+            val selections = LinkedHashSet<FocusedSelection>()
             if (remainingPrompt.contains('@')) {
                 for (match in FILE_MENTION_REGEX.findAll(remainingPrompt)) {
                     ProgressManager.checkCanceled()
-                    val rawPath = match.groupValues[1].trimEnd('.', ',', ':', ';', ')', ']')
+                    val startStr = match.groupValues[2]
+                    val endStr = match.groupValues[3]
+                    val rawPath = if (startStr.isEmpty()) {
+                        match.groupValues[1].trimEnd('.', ',', ':', ';', ')', ']')
+                    } else {
+                        match.groupValues[1]
+                    }
                     if (rawPath.isNotEmpty()) {
                         val mentionedFile = contextState.resolveFile(rawPath)
                         if (mentionedFile != null && mentionedFile.exists()) {
-                            contextState.applyFileMention(mentionedFile, targetMap)
+                            val startLine = startStr.toIntOrNull()
+                            if (startLine != null) {
+                                val endLine = endStr.toIntOrNull() ?: startLine
+                                selections.add(FocusedSelection(mentionedFile, startLine, endLine))
+                            } else {
+                                contextState.applyFileMention(mentionedFile, targetMap)
+                            }
                         }
                     }
                 }
             }
 
-            if (isCommit) targetMap else HashMap(targetMap)
+            val snapshot: Map<VirtualFile, ContextLevel> = if (isCommit) targetMap else HashMap(targetMap)
+            snapshot to selections.toList()
         }
 
         val sortedFiles = effectiveFileStates.entries
@@ -140,6 +165,7 @@ object PayloadGenerator {
 
         val fileSections = mutableListOf<String>()
         val manifestEntries = mutableListOf<String>()
+        val sentFullFiles = mutableSetOf<VirtualFile>()
 
         for ((file, level) in sortedFiles) {
             val entry = readAction {
@@ -218,10 +244,53 @@ object PayloadGenerator {
             when (entry) {
                 is RenderedFileEntry.Section -> {
                     entry.attachment?.let { attachments.add(it) }
+                    if (level == ContextLevel.COMPLETE && entry.attachment == null) {
+                        sentFullFiles.add(file)
+                    }
                     fileSections.add(entry.markdown)
                 }
                 is RenderedFileEntry.Manifest -> manifestEntries.add(entry.line)
                 null -> Unit
+            }
+        }
+
+        val focusedSelectionSections = mutableListOf<String>()
+        for (selection in focusedSelections) {
+            val rendered = readAction {
+                ProgressManager.checkCanceled()
+                val file = selection.file
+                if (!file.isValid || file.isDirectory || !ContextCapabilityUtil.isTextFile(file)) {
+                    return@readAction null
+                }
+
+                val rawText = try {
+                    extractRawText(file)
+                } catch (_: Exception) {
+                    return@readAction null
+                }
+                val normalized = rawText.replace("\r\n", "\n").replace("\r", "\n")
+                val lines = normalized.split('\n')
+                val effectiveLineCount = if (lines.size > 1 && lines.last().isEmpty()) lines.size - 1 else lines.size
+                if (effectiveLineCount == 0) return@readAction null
+
+                val rawStart = minOf(selection.startLine, selection.endLine)
+                val rawEnd = maxOf(selection.startLine, selection.endLine)
+                val startLine = rawStart.coerceIn(1, effectiveLineCount)
+                val endLine = rawEnd.coerceIn(startLine, effectiveLineCount)
+
+                if (file in sentFullFiles && startLine == 1 && endLine == effectiveLineCount) {
+                    return@readAction null
+                }
+
+                val slice = lines.subList(startLine - 1, endLine).joinToString("\n")
+                val relativePath = contextState.getRelativePath(file)
+                val extension = file.extension?.lowercase() ?: ""
+                val rangeLabel = if (startLine == endLine) "L$startLine" else "L$startLine-$endLine"
+                val fence = fenceFor(slice)
+                "### `$relativePath` ($rangeLabel)\n$fence${getMarkdownLang(extension)}\n$slice\n$fence\n"
+            }
+            if (rendered != null) {
+                focusedSelectionSections.add(rendered)
             }
         }
 
@@ -244,6 +313,16 @@ object PayloadGenerator {
                 }
 
                 appendLine("</project_context>")
+                appendLine()
+            }
+
+            if (focusedSelectionSections.isNotEmpty()) {
+                appendLine("<focused_selections>")
+                appendLine()
+                for (section in focusedSelectionSections) {
+                    appendLine(section)
+                }
+                appendLine("</focused_selections>")
                 appendLine()
             }
 
@@ -284,7 +363,7 @@ object PayloadGenerator {
         data class Manifest(val line: String) : RenderedFileEntry
     }
 
-    private fun fenceFor(content: String): String {
+    internal fun fenceFor(content: String): String {
         var maxRun = 0
         var currentRun = 0
         for (ch in content) {
@@ -298,7 +377,7 @@ object PayloadGenerator {
         return "`".repeat(maxOf(3, maxRun + 1))
     }
 
-    private fun getMarkdownLang(extension: String): String {
+    internal fun getMarkdownLang(extension: String): String {
         return when (extension) {
             "kt", "kts" -> "kotlin"
             "java" -> "java"
