@@ -165,10 +165,11 @@ class PromptCompletionProvider(
     }
 
     override fun acceptChar(c: Char): CharFilter.Result? {
-        return if (c.isLetterOrDigit() || c == '/' || c == '.' || c == '-' || c == '_' || c == '$' || c == '@') {
-            CharFilter.Result.ADD_TO_PREFIX
-        } else {
-            CharFilter.Result.HIDE_LOOKUP
+        return when {
+            c.isLetterOrDigit() || c == '/' || c == '.' || c == '-' || c == '_' || c == '$' || c == '@' ->
+                CharFilter.Result.ADD_TO_PREFIX
+            c == '#' -> CharFilter.Result.SELECT_ITEM_AND_FINISH_LOOKUP
+            else -> CharFilter.Result.HIDE_LOOKUP
         }
     }
 
@@ -252,12 +253,20 @@ class PromptCompletionProvider(
                     .withInsertHandler { context, _ ->
                         val start = context.startOffset
                         val end = context.tailOffset
-                        val replacement = "@${item.relativePath} "
+                        val isLineSlice = context.completionChar == '#' && !item.isDirectory
+                        val replacement = if (isLineSlice) {
+                            context.setAddCompletionChar(false)
+                            "@${item.relativePath}#L"
+                        } else {
+                            "@${item.relativePath} "
+                        }
                         context.document.replaceString(start, end, replacement)
                         context.editor.caretModel.moveToOffset(start + replacement.length)
 
-                        ApplicationManager.getApplication().invokeLater {
-                            onFileMentionSelected(item.file)
+                        if (!isLineSlice) {
+                            ApplicationManager.getApplication().invokeLater {
+                                onFileMentionSelected(item.file)
+                            }
                         }
                     }
             }
