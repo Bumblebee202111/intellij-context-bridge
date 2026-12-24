@@ -25,6 +25,11 @@ import java.util.concurrent.CopyOnWriteArrayList
 @Service(Service.Level.PROJECT)
 class BridgeSessionService(private val project: Project) : Disposable {
 
+    companion object {
+        private val GENERIC_CHAT_TITLES = setOf("Playground", "New Chat", "Untitled prompt")
+    }
+
+    private val ownerId: String = project.locationHash
     private val server = ApplicationManager.getApplication().getService(ContextBridgeServer::class.java)
     private val contextState = project.service<ContextState>()
     private val commandRegistry = project.service<CommandRegistryService>()
@@ -42,7 +47,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
         server.addTabsListener(this, ::handleTabsChanged)
         server.addHandshakeListener(this, ::handleTabHandshake)
         server.addMessageListener(this) { tabId, markdownText ->
-            if (tabId == activeTabId) {
+            if (tabId == activeTabId && server.isTabOwnedBy(tabId, ownerId)) {
                 processIncomingResponse(markdownText, fromWebSocket = true)
             }
         }
@@ -99,7 +104,9 @@ class BridgeSessionService(private val project: Project) : Disposable {
         }
     }
 
-    fun isBoundTabConnected(): Boolean = server.isTabConnected(activeTabId)
+    fun isBoundTabConnected(): Boolean {
+        return server.isTabConnected(activeTabId) && server.isTabOwnedBy(activeTabId, ownerId)
+    }
 
     fun getDisplayTabs(): List<BrowserTab> {
         val activeTabs = server.getActiveTabs()
@@ -107,7 +114,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
         if (boundId != null && activeTabs.none { it.id == boundId }) {
             val disconnectedTab = BrowserTab(
                 id = boundId,
-                pathname = activeTabPathname ?: "",
+                pathname = activeTabPathname ?: contextState.state.boundTabPathname,
                 title = contextState.state.boundTabTitle,
                 isConnected = false
             )
@@ -119,18 +126,21 @@ class BridgeSessionService(private val project: Project) : Disposable {
     fun changeBinding(newId: String?, newPathname: String, newTitle: String) {
         val oldId = activeTabId
         if (oldId != null && oldId != newId) {
-            server.sendToTab(oldId, "[UNBOUND]")
+            server.releaseTab(oldId, ownerId)
         }
         if (newId.isNullOrEmpty()) {
             activeTabId = null
             activeTabPathname = null
             contextState.state.boundTabTitle = ""
+            contextState.state.boundTabPathname = ""
         } else {
+            val needsClaim = oldId != newId || !server.isTabOwnedBy(newId, ownerId)
             activeTabId = newId
             activeTabPathname = newPathname
             contextState.state.boundTabTitle = newTitle
-            if (oldId != newId) {
-                server.sendToTab(newId, "[BOUND]|${project.name}")
+            contextState.state.boundTabPathname = newPathname
+            if (needsClaim) {
+                server.claimTab(newId, ownerId, project.name, ::handleBindingRevoked)
                 if (commandRegistry.isLoaded) {
                     sendCommandsToTab(newId, commandRegistry.getCommands())
                 }
@@ -139,9 +149,17 @@ class BridgeSessionService(private val project: Project) : Disposable {
         notifyStateChanged()
     }
 
+    private fun handleBindingRevoked() {
+        activeTabId = null
+        activeTabPathname = null
+        contextState.state.boundTabTitle = ""
+        contextState.state.boundTabPathname = ""
+        notifyStateChanged()
+    }
+
     fun sendPayload(payload: AiPayload): Boolean {
         val tabId = activeTabId ?: return false
-        if (!server.isTabConnected(tabId)) return false
+        if (!isBoundTabConnected()) return false
         val jsonString = Json.encodeToString(payload)
         server.sendToTab(tabId, jsonString)
         return true
@@ -170,9 +188,8 @@ class BridgeSessionService(private val project: Project) : Disposable {
     }
 
     private fun handleTabsChanged(tabs: List<BrowserTab>) {
-        val state = contextState.state
-        if (state.boundTabTitle.isNotEmpty() && !server.isTabConnected(activeTabId)) {
-            val match = tabs.find { it.title == state.boundTabTitle }
+        if (!isBoundTabConnected()) {
+            val match = findAutoRebindCandidate(tabs)
             if (match != null) {
                 changeBinding(match.id, match.pathname, match.title)
                 return
@@ -181,48 +198,47 @@ class BridgeSessionService(private val project: Project) : Disposable {
         notifyStateChanged()
     }
 
-    // Pathname and title update in separate steps during the first turn, so one anchors the binding while the other changes.
-    // A simultaneous change of both indicates navigation to a different chat.
     private fun handleTabHandshake(tab: BrowserTab) {
-        val state = contextState.state
-
-        if (state.boundTabTitle.isNotEmpty() && tab.title == state.boundTabTitle) {
-            if (tab.id != activeTabId || tab.pathname != activeTabPathname) {
-                changeBinding(tab.id, tab.pathname, tab.title)
-            } else {
-                server.sendToTab(tab.id, "[BOUND]|${project.name}")
-                notifyStateChanged()
-            }
-        } else if (tab.id == activeTabId) {
-            val promotedNewChat = isUnsavedChat(activeTabPathname, state.boundTabTitle) &&
-                tab.pathname.startsWith("/prompts/") && !tab.pathname.endsWith("/new_chat")
+        if (tab.id == activeTabId) {
+            val promotedNewChat = !isSavedChatPathname(activeTabPathname) && isSavedChatPathname(tab.pathname)
             if (tab.pathname == activeTabPathname || promotedNewChat) {
                 changeBinding(tab.id, tab.pathname, tab.title)
             } else {
                 changeBinding(null, "", "")
             }
-        }
-
-        if (commandRegistry.isLoaded) {
-            sendCommandsToTab(tab.id, commandRegistry.getCommands())
+        } else if (!isBoundTabConnected() && matchesPersistedSavedChat(tab) && !server.isTabOwned(tab.id)) {
+            changeBinding(tab.id, tab.pathname, tab.title)
         }
     }
 
-    private fun isUnsavedChat(pathname: String?, title: String): Boolean {
-        return pathname.isNullOrEmpty() ||
-            pathname == "/" ||
-            pathname.endsWith("/new_chat") ||
-            title in setOf("Playground", "New Chat", "Untitled prompt")
+    private fun findAutoRebindCandidate(tabs: List<BrowserTab>): BrowserTab? {
+        return tabs.firstOrNull { tab ->
+            !server.isTabOwned(tab.id) && matchesPersistedSavedChat(tab)
+        }
+    }
+
+    private fun matchesPersistedSavedChat(tab: BrowserTab): Boolean {
+        if (!isSavedChatPathname(tab.pathname)) return false
+        val state = contextState.state
+        if (isSavedChatPathname(state.boundTabPathname)) {
+            return tab.pathname == state.boundTabPathname
+        }
+        return state.boundTabPathname.isEmpty() &&
+            state.boundTabTitle.isNotEmpty() &&
+            state.boundTabTitle !in GENERIC_CHAT_TITLES &&
+            tab.title == state.boundTabTitle
+    }
+
+    private fun isSavedChatPathname(pathname: String?): Boolean {
+        return !pathname.isNullOrBlank() &&
+            pathname.startsWith("/prompts/") &&
+            !pathname.endsWith("/new_chat")
     }
 
     private fun handleCommandsChanged(commands: List<SlashCommand>) {
         val boundId = activeTabId
-        if (boundId != null && server.isTabConnected(boundId)) {
+        if (boundId != null && isBoundTabConnected()) {
             sendCommandsToTab(boundId, commands)
-        } else {
-            server.getActiveTabs().forEach { tab ->
-                sendCommandsToTab(tab.id, commands)
-            }
         }
     }
 
@@ -243,6 +259,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        activeTabId?.let { server.releaseTab(it, ownerId) }
         stateListeners.clear()
         responseListeners.clear()
     }

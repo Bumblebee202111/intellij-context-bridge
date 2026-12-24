@@ -83,6 +83,7 @@ class ContextState(
         var modelTurns: MutableList<ModelTurn> = CopyOnWriteArrayList()
         var externalRootPaths: MutableList<String> = CopyOnWriteArrayList()
         var boundTabTitle: String = ""
+        var boundTabPathname: String = ""
     }
 
     private var myState = State()

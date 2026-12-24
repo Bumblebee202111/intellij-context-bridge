@@ -27,7 +27,7 @@
     const PORTS = Array.from({length: 10}, (_, i) => 37373 + i);
     const activeSockets = new Map();
     const tabId = Math.random().toString(36).substring(2, 10);
-    let lastActivePort = null;
+    let boundPort = null;
 
     let statusPill;
     let toastTimeout = null;
@@ -214,16 +214,10 @@
     }
 
     function sendToIde(text) {
-        if (!win.__cbIsBound) return;
-
-        if (lastActivePort && activeSockets.has(lastActivePort) && activeSockets.get(lastActivePort).readyState === WebSocket.OPEN) {
-            activeSockets.get(lastActivePort).send(text);
-        } else {
-            activeSockets.forEach(ws => {
-                if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(text);
-                }
-            });
+        if (!win.__cbIsBound || boundPort === null) return;
+        const ws = activeSockets.get(boundPort);
+        if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(text);
         }
     }
 
@@ -1157,7 +1151,7 @@
                         ws.onmessage = (event) => {
                             if (event.data.startsWith('[BOUND]')) {
                                 win.__cbIsBound = true;
-                                lastActivePort = port;
+                                boundPort = port;
                                 const parts = event.data.split('|', 2);
                                 if (parts.length > 1 && parts[1].trim() !== '') {
                                     win.__cbProjectName = parts[1].trim();
@@ -1167,19 +1161,22 @@
                                 return;
                             }
                             if (event.data === '[UNBOUND]') {
-                                if (lastActivePort === null || lastActivePort === port) {
-                                    lastActivePort = null;
+                                if (boundPort === null || boundPort === port) {
+                                    boundPort = null;
                                     win.__cbIsBound = false;
                                     win.__cbProjectName = 'IntelliJ';
+                                    win.__cbCommands = [];
                                     updateStatusPill();
                                     updateUiElements();
                                 }
                                 return;
                             }
                             if (event.data.startsWith('[COMMANDS]')) {
-                                try {
-                                    win.__cbCommands = JSON.parse(event.data.substring(10));
-                                } catch (e) {
+                                if (!win.__cbIsBound || boundPort === port) {
+                                    try {
+                                        win.__cbCommands = JSON.parse(event.data.substring(10));
+                                    } catch (e) {
+                                    }
                                 }
                                 return;
                             }
@@ -1187,17 +1184,24 @@
                                 AIStudioDOM.Diagnostics.run(ws);
                                 return;
                             }
-                            lastActivePort = port;
+                            if (boundPort === null) {
+                                boundPort = port;
+                            }
                             handleIncomingPayload(event.data);
                         };
 
                         ws.onclose = () => {
                             activeSockets.delete(port);
-                            if (lastActivePort === port) {
-                                lastActivePort = null;
+                            const wasBoundPort = boundPort === port;
+                            if (wasBoundPort) {
+                                boundPort = null;
+                                win.__cbIsBound = false;
+                                win.__cbProjectName = 'IntelliJ';
+                                win.__cbCommands = [];
                             }
-                            if (wasOpen) {
+                            if (wasOpen || wasBoundPort) {
                                 updateStatusPill();
+                                updateUiElements();
                             }
                         };
 
