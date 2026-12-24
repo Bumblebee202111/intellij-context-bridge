@@ -7,16 +7,16 @@
 - Multi-Language AST Skeleton & Graph Extractors (Kotlin, Java, JS, TS, Vue) with Cross-IDE Support
 - Proactive Context Suggestion Engine (Editor/Git/Mention Seeds, IDF Scoring, Per-Seed Caching)
 - `Staged Context`, External Context Mounting, & Local Antigravity MCP Integration (`/mcp`)
-- Inline `@` File/Folder Mentions & Stackable `/` Slash Commands with Dynamic Variables
+- Inline `@` Mentions, Slice-Only `@path#L..` Selection Capture, & Stackable `/` Slash Commands with Dynamic Variables
 - Unified Intent Architecture (`ASK` vs `EDIT`), Dynamic Fencing, & CDATA-Aware `ide:` Tool Protocol
-- Anchor-Based Full-File Diff Reconstruction (`⋮` Dividers), Dynamic `Accept All` / `Apply Visible`, & Native Refactoring
+- Batch Lazy Diff Chain (`Review All`, In-Diff New-File Creation, Live Status, `LocalHistory` Labels), Anchor-Based Full-File Reconstruction (`⋮`), & Native Refactoring
 - Multi-Project WebSocket Bridge, Polite AI Studio Coexistence, Unfocused/Web-Turn Auto-Sync, Per-Model Memory, & Diagnostic Bridge
 - Ephemeral AI Commit Generation Workflow with Snapshot Restoration
 
 ## Upcoming Focus
 
 **Engineering Context (Git & Diagnostics)**
-* [ ] UI toggle to include active editor compiler errors/warnings in payloads.
+* [ ] On-demand insertion of selected active-editor compiler errors/warnings into the prompt.
 * [ ] Action to auto-select uncommitted/modified files from `git status`.
 * [ ] Option to send Git diffs for modified files already cached in session history.
 
