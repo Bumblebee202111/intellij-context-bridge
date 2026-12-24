@@ -14,8 +14,6 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
-import com.intellij.openapi.application.ReadConstraint
-import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.ide.CopyPasteManager
@@ -456,38 +454,7 @@ class ContextTreeManager(
             }
 
             val suggestions = ContextSuggestionEngine.calculateSuggestions(project, contextState)
-
-            val newDedupedFiles = mutableSetOf<VirtualFile>()
-            val cache = contextState.getDedupCache()
-            for ((file, currentLevel) in contextState.fileStates) {
-                if (currentLevel == ContextLevel.NONE || currentLevel == ContextLevel.MIXED) continue
-
-                val requiresCommit = readAction {
-                    ProgressManager.checkCanceled()
-                    if (!file.isValid) return@readAction false
-                    val relativePath = contextState.getRelativePath(file)
-                    cache[relativePath]?.level == currentLevel &&
-                        PayloadGenerator.needsPsiCommit(project, file, currentLevel)
-                }
-
-                val isDeduped = if (requiresCommit) {
-                    constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
-                        ProgressManager.checkCanceled()
-                        if (!file.isValid) return@constrainedReadAction false
-                        PayloadGenerator.isFileDeduped(project, contextState, file, currentLevel, cache)
-                    }
-                } else {
-                    readAction {
-                        ProgressManager.checkCanceled()
-                        if (!file.isValid) return@readAction false
-                        PayloadGenerator.isFileDeduped(project, contextState, file, currentLevel, cache)
-                    }
-                }
-
-                if (isDeduped) {
-                    newDedupedFiles.add(file)
-                }
-            }
+            val newDedupedFiles = PayloadGenerator.findDedupedFiles(project, contextState)
 
             val projectDir = readAction { project.guessProjectDir() }
             val shouldRefreshVfs = vfsStructureDirty

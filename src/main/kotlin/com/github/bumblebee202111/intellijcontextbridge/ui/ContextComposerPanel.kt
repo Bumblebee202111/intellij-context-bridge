@@ -746,7 +746,6 @@ class ContextComposerPanel(private val project: Project) : Disposable {
     }
 
     fun refreshUi(vfsStructureChanged: Boolean = false, forceMainRebuild: Boolean = false) {
-        promptCompletionProvider.refreshItems()
         treeManager.requestRefresh(vfsStructureChanged = vfsStructureChanged, forceMainRebuild = forceMainRebuild)
     }
 

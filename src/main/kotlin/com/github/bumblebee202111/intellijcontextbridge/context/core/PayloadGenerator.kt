@@ -29,6 +29,8 @@ object PayloadGenerator {
     )
     private val VCS_DIFF_TOKEN_REGEX = Regex("(?<!`)\\{\\{vcs_diff\\}\\}(?!`)")
 
+    private object NeedsPsiCommit
+
     private data class FocusedSelection(
         val file: VirtualFile,
         val startLine: Int,
@@ -42,12 +44,37 @@ object PayloadGenerator {
             ?: throw IllegalStateException("Missing required prompt resource: $filename")
     }
 
-    internal fun needsPsiCommit(project: Project, file: VirtualFile, level: ContextLevel): Boolean {
+    private fun needsPsiCommit(project: Project, file: VirtualFile, level: ContextLevel): Boolean {
         if (level != ContextLevel.SKELETON || file.isDirectory || !ContextCapabilityUtil.isTextFile(file)) {
             return false
         }
         val cachedDoc = FileDocumentManager.getInstance().getCachedDocument(file) ?: return false
         return PsiDocumentManager.getInstance(project).isUncommited(cachedDoc)
+    }
+
+    private suspend fun <T> readForFile(
+        project: Project,
+        file: VirtualFile,
+        level: ContextLevel,
+        shouldCheckCommit: () -> Boolean = { true },
+        block: () -> T
+    ): T {
+        val fastResult = readAction {
+            ProgressManager.checkCanceled()
+            if (file.isValid && shouldCheckCommit() && needsPsiCommit(project, file, level)) {
+                NeedsPsiCommit
+            } else {
+                block()
+            }
+        }
+        if (fastResult !== NeedsPsiCommit) {
+            @Suppress("UNCHECKED_CAST")
+            return fastResult as T
+        }
+        return constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
+            ProgressManager.checkCanceled()
+            block()
+        }
     }
 
     fun getFileHash(project: Project, contextState: ContextState, file: VirtualFile, level: ContextLevel): String {
@@ -84,6 +111,33 @@ object PayloadGenerator {
         } catch (e: Exception) {
             false
         }
+    }
+
+    suspend fun findDedupedFiles(
+        project: Project,
+        contextState: ContextState
+    ): Set<VirtualFile> {
+        val cache = contextState.getDedupCache()
+        if (cache.isEmpty()) return emptySet()
+
+        val dedupedFiles = mutableSetOf<VirtualFile>()
+        for ((file, currentLevel) in contextState.fileStates) {
+            if (currentLevel == ContextLevel.NONE || currentLevel == ContextLevel.MIXED) continue
+
+            val isDeduped = readForFile(
+                project = project,
+                file = file,
+                level = currentLevel,
+                shouldCheckCommit = { cache[contextState.getRelativePath(file)]?.level == currentLevel }
+            ) {
+                file.isValid && isFileDeduped(project, contextState, file, currentLevel, cache)
+            }
+
+            if (isDeduped) {
+                dedupedFiles.add(file)
+            }
+        }
+        return dedupedFiles
     }
 
     private fun extractRawText(file: VirtualFile): String {
@@ -183,17 +237,8 @@ object PayloadGenerator {
         val sentFullFiles = mutableSetOf<VirtualFile>()
 
         for ((file, level) in sortedFiles) {
-            val requiresCommit = readAction {
-                file.isValid && needsPsiCommit(project, file, level)
-            }
-            val processed = if (requiresCommit) {
-                constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
-                    processFileEntry(project, contextState, file, level, currentCache)
-                }
-            } else {
-                readAction {
-                    processFileEntry(project, contextState, file, level, currentCache)
-                }
+            val processed = readForFile(project, file, level) {
+                processFileEntry(project, contextState, file, level, currentCache)
             } ?: continue
 
             processed.record?.let { newTurn.sentFiles[processed.relativePath] = it }
