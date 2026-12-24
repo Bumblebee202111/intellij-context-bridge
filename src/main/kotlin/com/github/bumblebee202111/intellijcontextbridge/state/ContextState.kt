@@ -11,6 +11,7 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.State
 import com.intellij.openapi.components.Storage
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.guessProjectDir
@@ -18,6 +19,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiDocumentManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -26,15 +28,24 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.collections.remove
 
+data class ContentStamp(
+    val vfsStamp: Long,
+    val contentStamp: Long
+)
+
 data class SeedGraphCacheEntry(
-    val modificationStamp: Long,
+    val stamp: ContentStamp,
     val outgoingFiles: Set<VirtualFile>,
     val incomingScores: Map<VirtualFile, Int>
 )
 
+private data class HashCacheKey(
+    val file: VirtualFile,
+    val level: ContextLevel
+)
+
 private data class HashCacheEntry(
-    val stamp: Long,
-    val level: ContextLevel,
+    val stamp: ContentStamp,
     val hash: String
 )
 
@@ -106,7 +117,7 @@ class ContextState(
     private val pendingPromptInsertions = CopyOnWriteArrayList<String>()
 
     // Transient cache to prevent re-hashing unmodified files during UI renders
-    private val hashCache = ConcurrentHashMap<VirtualFile, HashCacheEntry>()
+    private val hashCache = ConcurrentHashMap<HashCacheKey, HashCacheEntry>()
 
     // Transient cache for per-seed PSI graph results (outgoing imports + incoming ReferencesSearch scores)
     private val seedGraphCache = ConcurrentHashMap<VirtualFile, SeedGraphCacheEntry>()
@@ -547,7 +558,7 @@ class ContextState(
             syncExternalRootPaths()
         }
         stagedFiles.removeIf { !it.isValid }
-        hashCache.keys.removeIf { !it.isValid }
+        hashCache.keys.removeIf { !it.file.isValid }
         seedGraphCache.entries.removeIf { (seed, entry) ->
             !seed.isValid ||
                 entry.outgoingFiles.any { !it.isValid } ||
@@ -560,38 +571,84 @@ class ContextState(
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    fun getCachedHash(file: VirtualFile, level: ContextLevel): String? {
-        val currentStamp = file.modificationStamp
-        val cached = hashCache[file]
-        return if (cached != null && cached.stamp == currentStamp && cached.level == level) {
+    fun getPsiStamp(file: VirtualFile): ContentStamp {
+        val cachedDoc = FileDocumentManager.getInstance().getCachedDocument(file)
+        val psiStamp = if (cachedDoc != null) {
+            PsiDocumentManager.getInstance(project).getLastCommittedStamp(cachedDoc)
+        } else {
+            -1L
+        }
+        return ContentStamp(vfsStamp = file.modificationStamp, contentStamp = psiStamp)
+    }
+
+    fun getContentStamp(file: VirtualFile, level: ContextLevel): ContentStamp {
+        if (file.isDirectory) {
+            return ContentStamp(vfsStamp = file.modificationStamp, contentStamp = -1L)
+        }
+        if (!ContextCapabilityUtil.isTextFile(file)) {
+            val extra = if (level == ContextLevel.COMPLETE) file.length else -1L
+            return ContentStamp(vfsStamp = file.modificationStamp, contentStamp = extra)
+        }
+        return if (level == ContextLevel.COMPLETE) {
+            val cachedDoc = FileDocumentManager.getInstance().getCachedDocument(file)
+            ContentStamp(vfsStamp = file.modificationStamp, contentStamp = cachedDoc?.modificationStamp ?: -1L)
+        } else {
+            getPsiStamp(file)
+        }
+    }
+
+    fun getCachedHash(
+        file: VirtualFile,
+        level: ContextLevel,
+        stamp: ContentStamp = getContentStamp(file, level)
+    ): String? {
+        val cached = hashCache[HashCacheKey(file, level)]
+        return if (cached != null && cached.stamp == stamp) {
             cached.hash
         } else {
             null
         }
     }
 
-    fun cacheHash(file: VirtualFile, level: ContextLevel, hash: String): String {
-        hashCache[file] = HashCacheEntry(file.modificationStamp, level, hash)
+    fun cacheHash(
+        file: VirtualFile,
+        level: ContextLevel,
+        hash: String,
+        stamp: ContentStamp = getContentStamp(file, level)
+    ): String {
+        hashCache[HashCacheKey(file, level)] = HashCacheEntry(stamp, hash)
         return hash
     }
 
-    fun cacheContentHash(file: VirtualFile, level: ContextLevel, content: String): String {
-        return cacheHash(file, level, calculateHash(content))
+    fun cacheContentHash(
+        file: VirtualFile,
+        level: ContextLevel,
+        content: String,
+        stamp: ContentStamp = getContentStamp(file, level)
+    ): String {
+        return cacheHash(file, level, calculateHash(content), stamp)
     }
 
-    fun getCachedSeedGraph(file: VirtualFile): SeedGraphCacheEntry? {
-        val currentStamp = file.modificationStamp
+    fun getCachedSeedGraph(
+        file: VirtualFile,
+        stamp: ContentStamp = getPsiStamp(file)
+    ): SeedGraphCacheEntry? {
         val cached = seedGraphCache[file]
-        return if (cached != null && cached.modificationStamp == currentStamp) {
+        return if (cached != null && cached.stamp == stamp) {
             cached
         } else {
             null
         }
     }
 
-    fun cacheSeedGraph(file: VirtualFile, outgoingFiles: Set<VirtualFile>, incomingScores: Map<VirtualFile, Int>) {
+    fun cacheSeedGraph(
+        file: VirtualFile,
+        stamp: ContentStamp,
+        outgoingFiles: Set<VirtualFile>,
+        incomingScores: Map<VirtualFile, Int>
+    ) {
         seedGraphCache[file] = SeedGraphCacheEntry(
-            modificationStamp = file.modificationStamp,
+            stamp = stamp,
             outgoingFiles = outgoingFiles,
             incomingScores = incomingScores
         )

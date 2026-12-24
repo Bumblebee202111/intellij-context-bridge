@@ -1,6 +1,7 @@
 package com.github.bumblebee202111.intellijcontextbridge.context.core
 
 import com.github.bumblebee202111.intellijcontextbridge.context.ep.LanguageGraphExtractor
+import com.github.bumblebee202111.intellijcontextbridge.state.ContentStamp
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextLevel
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
 import com.github.bumblebee202111.intellijcontextbridge.utils.ContextCapabilityUtil
@@ -20,6 +21,12 @@ import kotlinx.coroutines.delay
 import kotlin.math.sqrt
 
 object ContextSuggestionEngine {
+
+    private data class SeedInspection(
+        val stamp: ContentStamp,
+        val outgoing: Set<VirtualFile>,
+        val primaryElements: List<PsiElement>
+    )
 
     private fun isEligible(project: Project, file: VirtualFile): Boolean {
         return file.isValid && !file.isDirectory && !FileFilterUtil.isBulkExcluded(project, file)
@@ -98,10 +105,10 @@ object ContextSuggestionEngine {
 
         // 3. Granular Per-Seed Graph Traversal (Outgoing + Incoming saved per seed)
         for (seed in uncachedSeeds) {
-            val (seedOutgoing, primaryElements) = readAction {
-                if (!seed.isValid) return@readAction emptySet<VirtualFile>() to emptyList<PsiElement>()
-                val psiFile = psiManager.findFile(seed)
-                    ?: return@readAction emptySet<VirtualFile>() to emptyList<PsiElement>()
+            val inspection = readAction {
+                if (!seed.isValid) return@readAction null
+                val psiFile = psiManager.findFile(seed) ?: return@readAction null
+                val stamp = contextState.getPsiStamp(seed)
 
                 val extractor =
                     LanguageGraphExtractor.Companion.EP_NAME.extensionList.firstOrNull { it.isSupported(psiFile) }
@@ -121,13 +128,13 @@ object ContextSuggestionEngine {
                 }
 
                 val declarations = extractor?.getPrimaryDeclarations(psiFile) ?: emptyList()
-                outgoing to declarations
-            }
+                SeedInspection(stamp, outgoing, declarations)
+            } ?: continue
 
-            seedOutgoing.forEach { addScore(it, 15) }
+            inspection.outgoing.forEach { addScore(it, 15) }
             val seedIncomingScores = mutableMapOf<VirtualFile, Int>()
 
-            for (element in primaryElements) {
+            for (element in inspection.primaryElements) {
                 delay(10)
 
                 val elementUsageFiles = readAction {
@@ -160,7 +167,7 @@ object ContextSuggestionEngine {
             }
 
             if (seed.isValid) {
-                contextState.cacheSeedGraph(seed, seedOutgoing, seedIncomingScores)
+                contextState.cacheSeedGraph(seed, inspection.stamp, inspection.outgoing, seedIncomingScores)
             }
         }
 

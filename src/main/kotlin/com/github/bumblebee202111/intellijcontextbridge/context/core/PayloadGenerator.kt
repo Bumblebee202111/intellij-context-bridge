@@ -9,6 +9,8 @@ import com.github.bumblebee202111.intellijcontextbridge.state.IntentMode
 import com.github.bumblebee202111.intellijcontextbridge.state.UserTurn
 import com.github.bumblebee202111.intellijcontextbridge.utils.ContextCapabilityUtil
 import com.github.bumblebee202111.intellijcontextbridge.vcs.VcsUtil
+import com.intellij.openapi.application.ReadConstraint
+import com.intellij.openapi.application.constrainedReadAction
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -16,6 +18,8 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.psi.PsiDocumentManager
+import kotlinx.coroutines.CancellationException
 import java.util.Base64
 
 object PayloadGenerator {
@@ -38,18 +42,27 @@ object PayloadGenerator {
             ?: throw IllegalStateException("Missing required prompt resource: $filename")
     }
 
+    internal fun needsPsiCommit(project: Project, file: VirtualFile, level: ContextLevel): Boolean {
+        if (level != ContextLevel.SKELETON || file.isDirectory || !ContextCapabilityUtil.isTextFile(file)) {
+            return false
+        }
+        val cachedDoc = FileDocumentManager.getInstance().getCachedDocument(file) ?: return false
+        return PsiDocumentManager.getInstance(project).isUncommited(cachedDoc)
+    }
+
     fun getFileHash(project: Project, contextState: ContextState, file: VirtualFile, level: ContextLevel): String {
         ProgressManager.checkCanceled()
         if (file.isDirectory) return "EMPTY_DIR"
-        contextState.getCachedHash(file, level)?.let { return it }
+        val stamp = contextState.getContentStamp(file, level)
+        contextState.getCachedHash(file, level, stamp)?.let { return it }
 
         return if (ContextCapabilityUtil.isTextFile(file)) {
             val extractedText = extractTextContent(project, file, level) ?: "OMITTED_NON_CODE_SKELETON"
-            contextState.cacheContentHash(file, level, extractedText)
+            contextState.cacheContentHash(file, level, extractedText, stamp)
         } else if (level == ContextLevel.COMPLETE) {
-            contextState.cacheContentHash(file, level, "${file.modificationStamp}_${file.length}")
+            contextState.cacheContentHash(file, level, "${file.modificationStamp}_${file.length}", stamp)
         } else {
-            contextState.cacheHash(file, level, "OMITTED_BINARY_SKELETON")
+            contextState.cacheHash(file, level, "OMITTED_BINARY_SKELETON", stamp)
         }
     }
 
@@ -66,6 +79,8 @@ object PayloadGenerator {
 
         return try {
             getFileHash(project, contextState, file, level) == cachedRecord.hash
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             false
         }
@@ -168,80 +183,22 @@ object PayloadGenerator {
         val sentFullFiles = mutableSetOf<VirtualFile>()
 
         for ((file, level) in sortedFiles) {
-            val entry = readAction {
-                ProgressManager.checkCanceled()
-                if (!file.isValid) return@readAction null
-                if (file.isDirectory && file.children.isNotEmpty()) return@readAction null
-
-                val relativePath = contextState.getRelativePath(file)
-                val previousRecord = currentCache[relativePath]
-                val extension = file.extension?.lowercase() ?: ""
-                val isText = !file.isDirectory && ContextCapabilityUtil.isTextFile(file)
-
-                try {
-                    val cachedHash = if (isText) {
-                        contextState.getCachedHash(file, level)
-                    } else {
-                        getFileHash(project, contextState, file, level)
-                    }
-
-                    var extractedText: String? = null
-                    val currentHash = cachedHash ?: run {
-                        extractedText = extractTextContent(project, file, level)
-                        contextState.cacheContentHash(file, level, extractedText ?: "OMITTED_NON_CODE_SKELETON")
-                    }
-
-                    val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
-                    newTurn.sentFiles[relativePath] = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
-                    if (isDeduped) {
-                        return@readAction null
-                    }
-
-                    if (file.isDirectory) {
-                        return@readAction RenderedFileEntry.Manifest("- `$relativePath/` (Empty Directory)")
-                    }
-
-                    if (!isText) {
-                        val mime = ContextCapabilityUtil.getMediaMimeType(extension)
-                        return@readAction if (level == ContextLevel.COMPLETE && mime != null) {
-                            try {
-                                val bytes = file.contentsToByteArray()
-                                val base64 = Base64.getEncoder().encodeToString(bytes)
-                                RenderedFileEntry.Section(
-                                    markdown = "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n",
-                                    attachment = AiAttachment(file.name, mime, base64)
-                                )
-                            } catch (e: Exception) {
-                                RenderedFileEntry.Section("### ❌ `$relativePath` (Error reading file: ${e.message})\n")
-                            }
-                        } else if (mime != null) {
-                            RenderedFileEntry.Manifest("- `$relativePath` (Skeleton Media)")
-                        } else {
-                            RenderedFileEntry.Manifest("- `$relativePath` (Binary)")
-                        }
-                    }
-
-                    val textContent = if (cachedHash == null) extractedText else extractTextContent(project, file, level)
-                    if (level != ContextLevel.COMPLETE && textContent == null) {
-                        RenderedFileEntry.Manifest("- `$relativePath` (Skeleton)")
-                    } else if (textContent != null) {
-                        val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
-                        val fence = fenceFor(textContent)
-                        RenderedFileEntry.Section(
-                            "### \uD83D\uDCC4 `$relativePath`$levelTag\n$fence${getMarkdownLang(extension)}\n$textContent\n$fence\n"
-                        )
-                    } else {
-                        null
-                    }
-                } catch (e: Exception) {
-                    val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
-                    RenderedFileEntry.Section(
-                        "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n// Error reading file: ${e.message}\n```\n"
-                    )
-                }
+            val requiresCommit = readAction {
+                file.isValid && needsPsiCommit(project, file, level)
             }
+            val processed = if (requiresCommit) {
+                constrainedReadAction(ReadConstraint.withDocumentsCommitted(project)) {
+                    processFileEntry(project, contextState, file, level, currentCache)
+                }
+            } else {
+                readAction {
+                    processFileEntry(project, contextState, file, level, currentCache)
+                }
+            } ?: continue
 
-            when (entry) {
+            processed.record?.let { newTurn.sentFiles[processed.relativePath] = it }
+
+            when (val entry = processed.rendered) {
                 is RenderedFileEntry.Section -> {
                     entry.attachment?.let { attachments.add(it) }
                     if (level == ContextLevel.COMPLETE && entry.attachment == null) {
@@ -357,6 +314,126 @@ object PayloadGenerator {
             turn = newTurn
         )
     }
+
+    private fun processFileEntry(
+        project: Project,
+        contextState: ContextState,
+        file: VirtualFile,
+        level: ContextLevel,
+        currentCache: Map<String, FileStateRecord>
+    ): ProcessedFileEntry? {
+        ProgressManager.checkCanceled()
+        if (!file.isValid) return null
+        if (file.isDirectory && file.children.isNotEmpty()) return null
+
+        val relativePath = contextState.getRelativePath(file)
+        val previousRecord = currentCache[relativePath]
+        val extension = file.extension?.lowercase() ?: ""
+        val isText = !file.isDirectory && ContextCapabilityUtil.isTextFile(file)
+
+        return try {
+            if (file.isDirectory) {
+                val currentHash = "EMPTY_DIR"
+                val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
+                val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
+                return ProcessedFileEntry(
+                    relativePath = relativePath,
+                    record = record,
+                    rendered = if (isDeduped) null else RenderedFileEntry.Manifest("- `$relativePath/` (Empty Directory)")
+                )
+            }
+
+            if (!isText) {
+                val currentHash = getFileHash(project, contextState, file, level)
+                val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
+                val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
+                if (isDeduped) {
+                    return ProcessedFileEntry(relativePath, record, rendered = null)
+                }
+
+                val mime = ContextCapabilityUtil.getMediaMimeType(extension)
+                return if (level == ContextLevel.COMPLETE && mime != null) {
+                    try {
+                        val bytes = file.contentsToByteArray()
+                        val base64 = Base64.getEncoder().encodeToString(bytes)
+                        ProcessedFileEntry(
+                            relativePath = relativePath,
+                            record = record,
+                            rendered = RenderedFileEntry.Section(
+                                markdown = "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n",
+                                attachment = AiAttachment(file.name, mime, base64)
+                            )
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        ProcessedFileEntry(
+                            relativePath = relativePath,
+                            record = null,
+                            rendered = RenderedFileEntry.Section("### ❌ `$relativePath` (Error reading file: ${e.message})\n")
+                        )
+                    }
+                } else if (mime != null) {
+                    ProcessedFileEntry(relativePath, record, RenderedFileEntry.Manifest("- `$relativePath` (Skeleton Media)"))
+                } else {
+                    ProcessedFileEntry(relativePath, record, RenderedFileEntry.Manifest("- `$relativePath` (Binary)"))
+                }
+            }
+
+            val stamp = contextState.getContentStamp(file, level)
+            val cachedHash = contextState.getCachedHash(file, level, stamp)
+            if (cachedHash != null && previousRecord?.level == level && previousRecord.hash == cachedHash) {
+                return ProcessedFileEntry(
+                    relativePath = relativePath,
+                    record = FileStateRecord(level, cachedHash, wasDeduped = true),
+                    rendered = null
+                )
+            }
+
+            val extractedText = extractTextContent(project, file, level)
+            val currentHash = contextState.cacheContentHash(
+                file = file,
+                level = level,
+                content = extractedText ?: "OMITTED_NON_CODE_SKELETON",
+                stamp = stamp
+            )
+            val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
+            val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
+            if (isDeduped) {
+                return ProcessedFileEntry(relativePath, record, rendered = null)
+            }
+
+            val rendered = if (level != ContextLevel.COMPLETE && extractedText == null) {
+                RenderedFileEntry.Manifest("- `$relativePath` (Skeleton)")
+            } else if (extractedText != null) {
+                val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
+                val fence = fenceFor(extractedText)
+                RenderedFileEntry.Section(
+                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n$fence${getMarkdownLang(extension)}\n$extractedText\n$fence\n"
+                )
+            } else {
+                null
+            }
+            ProcessedFileEntry(relativePath, record, rendered)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
+            ProcessedFileEntry(
+                relativePath = relativePath,
+                record = null,
+                rendered = RenderedFileEntry.Section(
+                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n// Error reading file: ${e.message}\n```\n"
+                )
+            )
+        }
+    }
+
+    private data class ProcessedFileEntry(
+        val relativePath: String,
+        val record: FileStateRecord?,
+        val rendered: RenderedFileEntry?
+    )
 
     private sealed interface RenderedFileEntry {
         data class Section(val markdown: String, val attachment: AiAttachment? = null) : RenderedFileEntry
