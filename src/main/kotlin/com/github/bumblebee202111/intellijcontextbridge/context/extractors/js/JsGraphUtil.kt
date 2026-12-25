@@ -12,8 +12,9 @@ import com.intellij.psi.PsiElement
 import com.intellij.psi.PsiNamedElement
 
 object JsGraphUtil {
-    private val IMPORT_FROM_REGEX = Regex("""(?:from\s+|require\(\s*|import\(\s*|import\s+)['"]([^'"]+)['"]""")
+    private val IMPORT_FROM_REGEX = Regex("""(?:from\s+|import\s+)['"]([^'"]+)['"]""")
     private val SPECIFIERS_REGEX = Regex("""\{([^}]+)\}""")
+    private val AS_ALIAS_REGEX = Regex("""\s+as\s+""")
 
     fun extractImports(element: ES6ImportDeclaration, target: MutableSet<String>) {
         val text = element.text
@@ -29,7 +30,7 @@ object JsGraphUtil {
 
         SPECIFIERS_REGEX.find(text)?.let { match ->
             match.groupValues[1].split(",").forEach { spec ->
-                val specName = spec.trim().split(Regex("""\s+as\s+""")).last().trim()
+                val specName = spec.trim().split(AS_ALIAS_REGEX).first().trim()
                 if (specName.isNotBlank()) {
                     target.add(specName)
                 }

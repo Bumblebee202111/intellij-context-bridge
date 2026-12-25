@@ -363,26 +363,16 @@ class ChatTimelinePanel(
                 null
             }
         }
-        val editIndexByToolIdx = buildMap {
-            var editIdx = 0
-            tools.forEachIndexed { toolIdx, tool ->
-                if (tool is EditFileTool) {
-                    put(toolIdx, editIdx++)
-                }
-            }
-        }
-        var reviewAllAdded = false
+        var editIdx = 0
 
-        for ((toolIdx, tool) in tools.withIndex()) {
+        for (tool in tools) {
             when (tool) {
                 is ReadFileTool -> Unit
                 is EditFileTool -> {
-                    if (!reviewAllAdded && editItems.size > 1) {
+                    if (editIdx == 0 && editItems.size > 1) {
                         card.add(buildReviewAllCard(turn.id, editItems))
-                        reviewAllAdded = true
                     }
-                    val editIdx = editIndexByToolIdx.getValue(toolIdx)
-                    card.add(buildEditToolCard(turn.id, editItems, editIdx))
+                    card.add(buildEditToolCard(turn.id, editItems, editIdx++))
                 }
                 is DeleteFileTool -> card.add(buildDeleteToolCard(tool))
                 is RenameFileTool -> card.add(buildRenameToolCard(tool))

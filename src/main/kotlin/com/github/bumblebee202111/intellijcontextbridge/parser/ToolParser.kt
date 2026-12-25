@@ -95,8 +95,7 @@ object ToolParser {
                     val code = extractCode(content)
 
                     if (path != null && code != null) {
-                        val lang = path.substringAfterLast('.', "")
-                        tools.add(EditFileTool(path, lang, code, explanation))
+                        tools.add(EditFileTool(path, code, explanation))
                     }
                 }
                 "delete_file" -> {
@@ -237,16 +236,11 @@ object ToolParser {
         val raw = content.substring(contentStart, endIndex)
         val trimmedOuter = raw.trim()
 
-        val inner = if (trimmedOuter.startsWith("<![CDATA[") && trimmedOuter.endsWith("]]>")) {
-            trimmedOuter
-                .removePrefix("<![CDATA[")
-                .removeSuffix("]]>")
-                .replace("]]]]><![CDATA[>", "]]>")
-        } else if (trimmedOuter.startsWith("<![CDATA[")) {
+        val inner = if (trimmedOuter.startsWith("<![CDATA[")) {
             trimmedOuter
                 .removePrefix("<![CDATA[")
                 .substringBeforeLast("]]>")
-                .replace("]]]]><![CDATA[>", "]]>")
+                .replace("]]>", "]]>")
         } else {
             raw
         }

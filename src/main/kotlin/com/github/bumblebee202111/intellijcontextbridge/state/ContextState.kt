@@ -713,10 +713,6 @@ class ContextState(
 
     fun getLastTurn(): UserTurn? = myState.turns.lastOrNull()
 
-    fun removeLastTurn(): UserTurn? {
-        return if (myState.turns.isNotEmpty()) myState.turns.removeLast() else null
-    }
-
     fun getPromptHistory(): List<String> {
         return myState.turns.map { it.prompt }.filter { it.isNotBlank() }.distinct()
     }

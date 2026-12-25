@@ -22,7 +22,7 @@ import javax.swing.JList
 import javax.swing.JPanel
 import javax.swing.SwingUtilities
 
-class DiagnosticDialog(private val project: Project, private val tabId: String? = null) : DialogWrapper(project, true) {
+class DiagnosticDialog(private val project: Project) : DialogWrapper(project, true) {
     private val bridgeSession = project.service<BridgeSessionService>()
     private val listModel = DefaultListModel<DiagnosticStep>()
     private val stepList = JBList(listModel)
@@ -73,7 +73,7 @@ class DiagnosticDialog(private val project: Project, private val tabId: String? 
             }
         }
 
-        bridgeSession.runDiagnostics(disposable, tabId) { result ->
+        bridgeSession.runDiagnostics(disposable) { result ->
             SwingUtilities.invokeLater {
                 result.onSuccess { report ->
                     listModel.clear()

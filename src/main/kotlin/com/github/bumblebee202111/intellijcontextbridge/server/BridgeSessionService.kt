@@ -40,7 +40,6 @@ class BridgeSessionService(private val project: Project) : Disposable {
 
     var activeTabId: String? = null
         private set
-    private var activeTabPathname: String? = null
 
     init {
         server.start()
@@ -108,7 +107,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
         if (boundId != null && activeTabs.none { it.id == boundId }) {
             val disconnectedTab = BrowserTab(
                 id = boundId,
-                pathname = activeTabPathname ?: contextState.state.boundTabPathname,
+                pathname = contextState.state.boundTabPathname,
                 title = contextState.state.boundTabTitle,
                 isConnected = false
             )
@@ -124,13 +123,11 @@ class BridgeSessionService(private val project: Project) : Disposable {
         }
         if (newId.isNullOrEmpty()) {
             activeTabId = null
-            activeTabPathname = null
             contextState.state.boundTabTitle = ""
             contextState.state.boundTabPathname = ""
         } else {
             val needsClaim = oldId != newId || !server.isTabOwnedBy(newId, ownerId)
             activeTabId = newId
-            activeTabPathname = newPathname
             contextState.state.boundTabTitle = newTitle
             contextState.state.boundTabPathname = newPathname
             if (needsClaim) {
@@ -145,7 +142,6 @@ class BridgeSessionService(private val project: Project) : Disposable {
 
     private fun handleBindingRevoked() {
         activeTabId = null
-        activeTabPathname = null
         contextState.state.boundTabTitle = ""
         contextState.state.boundTabPathname = ""
         notifyStateChanged()
@@ -160,10 +156,9 @@ class BridgeSessionService(private val project: Project) : Disposable {
 
     fun runDiagnostics(
         parentDisposable: Disposable,
-        tabId: String? = activeTabId,
         onResult: (Result<DiagnosticReport>) -> Unit
     ) {
-        val targetTabId = tabId ?: return
+        val targetTabId = activeTabId ?: return
         server.addDiagnosticListener(parentDisposable) { incomingTabId, json ->
             if (incomingTabId == targetTabId) {
                 val result = runCatching {
@@ -193,8 +188,9 @@ class BridgeSessionService(private val project: Project) : Disposable {
 
     private fun handleTabHandshake(tab: BrowserTab) {
         if (tab.id == activeTabId) {
-            val promotedNewChat = !isSavedChatPathname(activeTabPathname) && isSavedChatPathname(tab.pathname)
-            if (tab.pathname == activeTabPathname || promotedNewChat) {
+            val currentPathname = contextState.state.boundTabPathname
+            val promotedNewChat = !isSavedChatPathname(currentPathname) && isSavedChatPathname(tab.pathname)
+            if (tab.pathname == currentPathname || promotedNewChat) {
                 changeBinding(tab.id, tab.pathname, tab.title)
             } else {
                 changeBinding(null, "", "")

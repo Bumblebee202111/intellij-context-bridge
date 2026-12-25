@@ -24,6 +24,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -147,7 +148,7 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
 
             for (port in 37373..37382) {
                 try {
-                    ServerSocket(port).use { }
+                    ServerSocket(port, 50, InetAddress.getLoopbackAddress()).use { }
                     assignedPort = port
                     break
                 } catch (e: Exception) {

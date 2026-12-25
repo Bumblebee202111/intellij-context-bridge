@@ -10,8 +10,8 @@ import com.intellij.diff.DiffContentFactory
 import com.intellij.diff.DiffContextEx
 import com.intellij.diff.DiffDialogHints
 import com.intellij.diff.DiffManager
-import com.intellij.diff.chains.DiffRequestChain
 import com.intellij.diff.chains.DiffRequestProducer
+import com.intellij.diff.chains.SimpleDiffRequestChain
 import com.intellij.diff.requests.DiffRequest
 import com.intellij.diff.requests.SimpleDiffRequest
 import com.intellij.diff.tools.simple.SimpleDiffChange
@@ -45,7 +45,6 @@ import com.intellij.openapi.project.guessProjectDir
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.TextRange
 import com.intellij.openapi.util.UserDataHolder
-import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
@@ -115,14 +114,6 @@ object IdeToolExecutor {
         }
     }
 
-    private class EditDiffRequestChain(
-        private val initialIndex: Int,
-        private val producers: List<DiffRequestProducer>
-    ) : UserDataHolderBase(), DiffRequestChain {
-        override fun getRequests(): List<DiffRequestProducer> = producers
-        override fun getIndex(): Int = initialIndex
-    }
-
     fun openEditDiffChain(
         project: Project,
         contextState: ContextState,
@@ -156,7 +147,9 @@ object IdeToolExecutor {
             }
         }
 
-        val chain = EditDiffRequestChain(safeInitialIndex, producers)
+        val chain = SimpleDiffRequestChain.fromProducers(producers).apply {
+            index = safeInitialIndex
+        }
         DiffManager.getInstance().showDiff(project, chain, DiffDialogHints.DEFAULT)
     }
 
@@ -176,7 +169,7 @@ object IdeToolExecutor {
                 project.guessProjectDir()?.path?.let { File(it, tool.filePath) }
             }
         }
-        val fileType = vf?.fileType ?: FileTypeManager.getInstance().getFileTypeByExtension(tool.language)
+        val fileType = vf?.fileType ?: FileTypeManager.getInstance().getFileTypeByFileName(File(tool.filePath).name)
         val document = vf?.let { FileDocumentManager.getInstance().getDocument(it) }
         return ResolvedEditTarget(vf, targetFile, fileType, document)
     }

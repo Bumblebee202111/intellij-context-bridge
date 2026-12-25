@@ -14,7 +14,6 @@ data class ReadFileTool(
 
 data class EditFileTool(
     val filePath: String,
-    val language: String,
     val code: String,
     override val explanation: String
 ) : AgentTool.Mutation

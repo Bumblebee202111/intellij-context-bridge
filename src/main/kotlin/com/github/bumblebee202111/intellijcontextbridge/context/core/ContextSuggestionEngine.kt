@@ -33,17 +33,11 @@ object ContextSuggestionEngine {
     }
 
     suspend fun calculateSuggestions(project: Project, contextState: ContextState): Set<VirtualFile> {
-        val scores = mutableMapOf<VirtualFile, Int>()
-
-        fun addScore(file: VirtualFile, points: Int) {
-            scores[file] = (scores[file] ?: 0) + points
-        }
-
         val psiManager = PsiManager.getInstance(project)
         val projectScope = GlobalSearchScope.projectScope(project)
 
         // 1. Fast Read Action: Collect seeds and apply already-cached graphs
-        val (initialScores, uncachedSeeds) = readAction {
+        val (scores, uncachedSeeds) = readAction {
             val localScores = mutableMapOf<VirtualFile, Int>()
             val seedFiles = mutableSetOf<VirtualFile>()
             val localUncached = mutableListOf<VirtualFile>()
@@ -53,24 +47,23 @@ object ContextSuggestionEngine {
                 localScores[file] = (localScores[file] ?: 0) + points
             }
 
+            fun addSeed(file: VirtualFile, points: Int) {
+                if (!isEligible(project, file)) return
+                localScores[file] = (localScores[file] ?: 0) + points
+                seedFiles.add(file)
+            }
+
             val fileEditorManager = FileEditorManager.getInstance(project)
             val activeFiles = fileEditorManager.selectedFiles.toSet()
-            activeFiles.forEach {
-                awardLocal(it, 50)
-                if (isEligible(project, it)) seedFiles.add(it)
-            }
+            activeFiles.forEach { addSeed(it, 50) }
 
             fileEditorManager.openFiles.forEach {
                 if (!activeFiles.contains(it)) {
-                    awardLocal(it, 20)
-                    if (isEligible(project, it)) seedFiles.add(it)
+                    addSeed(it, 20)
                 }
             }
 
-            ChangeListManager.getInstance(project).affectedFiles.forEach {
-                awardLocal(it, 40)
-                if (isEligible(project, it)) seedFiles.add(it)
-            }
+            ChangeListManager.getInstance(project).affectedFiles.forEach { addSeed(it, 40) }
 
             contextState.fileStates.forEach { (file, level) ->
                 if (level == ContextLevel.COMPLETE && isEligible(project, file)) {
@@ -92,7 +85,9 @@ object ContextSuggestionEngine {
             localScores to localUncached
         }
 
-        initialScores.forEach { (file, pts) -> addScore(file, pts) }
+        fun addScore(file: VirtualFile, points: Int) {
+            scores[file] = (scores[file] ?: 0) + points
+        }
 
         // 2. Pre-index project filenames only if there are uncached seeds
         val filenamesByShortName = if (uncachedSeeds.isNotEmpty()) {
