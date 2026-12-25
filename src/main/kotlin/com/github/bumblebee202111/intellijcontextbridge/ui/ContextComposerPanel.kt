@@ -6,6 +6,7 @@ import com.github.bumblebee202111.intellijcontextbridge.context.core.PayloadGene
 import com.github.bumblebee202111.intellijcontextbridge.server.BridgeSessionService
 import com.github.bumblebee202111.intellijcontextbridge.server.BrowserTab
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
+import com.github.bumblebee202111.intellijcontextbridge.state.ExternalDirMode
 import com.github.bumblebee202111.intellijcontextbridge.state.IntentMode
 import com.github.bumblebee202111.intellijcontextbridge.state.UserTurn
 import com.intellij.codeInsight.AutoPopupController
@@ -266,13 +267,11 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         contextState.scope.launch {
             val resolved = contextState.resolvePathsRefreshing(paths)
             val requestedFiles = readAction {
-                contextState.addOrStageFiles(
-                    files = resolved,
-                    stage = stagePending,
-                    clearStaged = false,
-                    promoteDirsToProjectRoot = true,
-                    selectExternalDirs = true
-                ).affectedFiles
+                if (stagePending) {
+                    contextState.stageFiles(resolved, ExternalDirMode.MOUNT_AND_SELECT)
+                } else {
+                    contextState.addFilesToContext(resolved, ExternalDirMode.MOUNT_AND_SELECT)
+                }.affectedFiles
             }
 
             ApplicationManager.getApplication().invokeLater({
@@ -419,7 +418,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
                         description = "Select files or folders to include in Context Bridge"
                     }
                     FileChooser.chooseFiles(descriptor, project, null) { files ->
-                        treeManager.attachAndStageFiles(promoteDirsToProjectRoot = false) { files }
+                        treeManager.attachAndStageFiles(ExternalDirMode.MOUNT_EXACT) { files }
                     }
                 }
             })

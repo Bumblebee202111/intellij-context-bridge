@@ -9,6 +9,7 @@ import com.github.bumblebee202111.intellijcontextbridge.parser.FillCommitMessage
 import com.github.bumblebee202111.intellijcontextbridge.parser.ReadFileTool
 import com.github.bumblebee202111.intellijcontextbridge.parser.ToolParser
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
+import com.github.bumblebee202111.intellijcontextbridge.state.ExternalDirMode
 import com.github.bumblebee202111.intellijcontextbridge.vcs.CommitBridgeService
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
@@ -88,13 +89,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
             contextState.scope.launch {
                 val resolved = contextState.resolvePathsRefreshing(readPaths)
                 readAction {
-                    contextState.addOrStageFiles(
-                        files = resolved,
-                        stage = true,
-                        clearStaged = false,
-                        promoteDirsToProjectRoot = true,
-                        selectExternalDirs = true
-                    )
+                    contextState.stageFiles(resolved, ExternalDirMode.MOUNT_AND_SELECT)
                 }
                 notifyResponseProcessed()
             }

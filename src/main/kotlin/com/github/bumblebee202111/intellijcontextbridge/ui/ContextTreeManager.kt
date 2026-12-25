@@ -4,6 +4,7 @@ import com.github.bumblebee202111.intellijcontextbridge.context.core.ContextSugg
 import com.github.bumblebee202111.intellijcontextbridge.context.core.PayloadGenerator
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextLevel
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
+import com.github.bumblebee202111.intellijcontextbridge.state.ExternalDirMode
 import com.github.bumblebee202111.intellijcontextbridge.utils.ContextCapabilityUtil
 import com.github.bumblebee202111.intellijcontextbridge.utils.FileFilterUtil
 import com.intellij.icons.AllIcons
@@ -150,19 +151,14 @@ class ContextTreeManager(
     }
 
     fun attachAndStageFiles(
-        promoteDirsToProjectRoot: Boolean = true,
+        externalDirMode: ExternalDirMode = ExternalDirMode.MOUNT_PROJECT_ROOT,
         filesProvider: suspend () -> Collection<VirtualFile>
     ) {
         contextState.scope.launch {
             val files = filesProvider()
             if (files.isEmpty()) return@launch
             val refreshScope = readAction {
-                val result = contextState.addOrStageFiles(
-                    files = files,
-                    stage = true,
-                    clearStaged = false,
-                    promoteDirsToProjectRoot = promoteDirsToProjectRoot
-                )
+                val result = contextState.stageFiles(files, externalDirMode)
                 when {
                     result.externalRootsChanged -> RefreshScope.VFS
                     result.affectedFiles.isNotEmpty() -> RefreshScope.MAIN_TREE
@@ -208,7 +204,7 @@ class ContextTreeManager(
                 transferable.getTransferData(DataFlavor.javaFileListFlavor) as? List<File>
             }.getOrNull()
             if (!droppedFiles.isNullOrEmpty()) {
-                attachAndStageFiles(promoteDirsToProjectRoot = true) {
+                attachAndStageFiles {
                     droppedFiles.mapNotNull { LocalFileSystem.getInstance().refreshAndFindFileByIoFile(it) }
                 }
                 return true
@@ -220,7 +216,7 @@ class ContextTreeManager(
                 transferable.getTransferData(DataFlavor.stringFlavor) as? String
             }.getOrNull()
             if (!rawText.isNullOrBlank()) {
-                attachAndStageFiles(promoteDirsToProjectRoot = true) {
+                attachAndStageFiles {
                     resolveFilesFromText(rawText)
                 }
                 return true
@@ -232,21 +228,14 @@ class ContextTreeManager(
 
     private suspend fun resolveFilesFromText(rawText: String): List<VirtualFile> {
         val resolved = LinkedHashSet<VirtualFile>()
-        val userHome = System.getProperty("user.home")
 
         fun cleanToken(raw: String): String {
-            var token = raw.trim()
+            return raw.trim()
                 .removeSurrounding("\"")
                 .removeSurrounding("'")
                 .removeSurrounding("`")
                 .removePrefix("@")
                 .trimEnd(',', ';')
-            if (token.startsWith("file://")) {
-                token = token.removePrefix("file://")
-            } else if (token.startsWith("~/") && !userHome.isNullOrBlank()) {
-                token = userHome.trimEnd('/', '\\') + token.removePrefix("~")
-            }
-            return token
         }
 
         suspend fun resolveCandidate(rawCandidate: String): VirtualFile? {

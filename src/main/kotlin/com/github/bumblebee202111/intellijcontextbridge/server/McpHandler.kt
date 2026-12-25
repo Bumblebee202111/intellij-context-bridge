@@ -1,6 +1,7 @@
 package com.github.bumblebee202111.intellijcontextbridge.server
 
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
+import com.github.bumblebee202111.intellijcontextbridge.state.ExternalDirMode
 import com.intellij.openapi.application.readAction
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.thisLogger
@@ -182,8 +183,7 @@ object McpHandler {
         val unresolved = mutableListOf<String>()
 
         for (rawPath in paths) {
-            val normalized = normalizePath(rawPath)
-            val vf = contextState.resolveFileRefreshing(normalized)
+            val vf = contextState.resolveFileRefreshing(rawPath)
             if (vf != null && vf.isValid && vf.exists()) {
                 resolved.add(vf)
             } else {
@@ -202,12 +202,10 @@ object McpHandler {
 
         val stageResult = readAction {
             contextState.ensureInitialized()
-            contextState.addOrStageFiles(
+            contextState.stageFiles(
                 files = resolved,
-                stage = true,
-                clearStaged = clearStaged,
-                promoteDirsToProjectRoot = true,
-                selectExternalDirs = false
+                externalDirMode = ExternalDirMode.MOUNT_PROJECT_ROOT,
+                clearStaged = clearStaged
             )
         }
 
@@ -253,19 +251,6 @@ object McpHandler {
             return focused
         }
         return openProjects.last()
-    }
-
-    private fun normalizePath(raw: String): String {
-        var path = raw.trim()
-        if (path.startsWith("file://")) {
-            path = runCatching { URI(path).path }.getOrNull() ?: path.removePrefix("file://")
-        } else if (path.startsWith("~/")) {
-            val userHome = System.getProperty("user.home")
-            if (!userHome.isNullOrBlank()) {
-                path = userHome.trimEnd('/', '\\') + path.removePrefix("~")
-            }
-        }
-        return path
     }
 
     private fun isLocalhostOrigin(origin: String): Boolean {

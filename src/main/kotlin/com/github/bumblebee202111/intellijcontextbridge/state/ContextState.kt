@@ -23,10 +23,10 @@ import com.intellij.psi.PsiDocumentManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.net.URI
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import kotlin.collections.remove
 
 data class ContentStamp(
     val vfsStamp: Long,
@@ -49,7 +49,13 @@ private data class HashCacheEntry(
     val hash: String
 )
 
-data class StageFilesResult(
+enum class ExternalDirMode {
+    MOUNT_EXACT,
+    MOUNT_PROJECT_ROOT,
+    MOUNT_AND_SELECT
+}
+
+data class AddFilesResult(
     val affectedFiles: Set<VirtualFile>,
     val externalRootsChanged: Boolean
 )
@@ -62,6 +68,7 @@ class ContextState(
 ) : PersistentStateComponent<ContextState.State> {
 
     companion object {
+        private val WINDOWS_DRIVE_URI_PATH_REGEX = Regex("^/[a-zA-Z]:/")
         private val PRIMARY_ROOT_MARKERS = setOf(".git", ".idea", ".vscode")
         private val SECONDARY_ROOT_MARKERS = setOf(
             "settings.gradle",
@@ -236,8 +243,25 @@ class ContextState(
         return file.path
     }
 
+    private fun normalizePath(raw: String): String {
+        var path = raw.trim()
+        if (path.startsWith("file://")) {
+            path = runCatching { URI(path).path }.getOrNull() ?: path.removePrefix("file://")
+            if (WINDOWS_DRIVE_URI_PATH_REGEX.containsMatchIn(path)) {
+                path = path.substring(1)
+            }
+        } else if (path.startsWith("~/") || path.startsWith("~\\")) {
+            val userHome = System.getProperty("user.home")
+            if (!userHome.isNullOrBlank()) {
+                path = userHome.trimEnd('/', '\\') + path.substring(1)
+            }
+        }
+        return path.replace('\\', '/')
+    }
+
     fun resolveFile(path: String): VirtualFile? {
-        val normalized = path.replace('\\', '/')
+        val normalized = normalizePath(path)
+        if (normalized.isEmpty()) return null
         val projectDir = project.guessProjectDir()
         if (projectDir != null) {
             projectDir.findFileByRelativePath(normalized)?.let { return it }
@@ -258,10 +282,11 @@ class ContextState(
     }
 
     suspend fun resolveFileRefreshing(path: String): VirtualFile? {
-        val existing = readAction { resolveFile(path) }
+        val normalized = normalizePath(path)
+        if (normalized.isEmpty()) return null
+        val existing = readAction { resolveFile(normalized) }
         if (existing != null && existing.exists()) return existing
 
-        val normalized = path.replace('\\', '/')
         val projectPath = readAction { project.guessProjectDir()?.path }
         val candidateIo = listOfNotNull(
             projectPath?.let { File(it, normalized) },
@@ -352,13 +377,10 @@ class ContextState(
         return changed
     }
 
-    fun addOrStageFiles(
+    fun addFilesToContext(
         files: Collection<VirtualFile>,
-        stage: Boolean = true,
-        clearStaged: Boolean = false,
-        promoteDirsToProjectRoot: Boolean = true,
-        selectExternalDirs: Boolean = false
-    ): StageFilesResult {
+        externalDirMode: ExternalDirMode = ExternalDirMode.MOUNT_PROJECT_ROOT
+    ): AddFilesResult {
         val projectDir = project.guessProjectDir()
         val affectedFiles = LinkedHashSet<VirtualFile>()
         var externalChanged = false
@@ -391,7 +413,7 @@ class ContextState(
                     affectedFiles.add(file)
                 }
             } else {
-                val mountRoot = if (!file.isDirectory || promoteDirsToProjectRoot) {
+                val mountRoot = if (!file.isDirectory || externalDirMode != ExternalDirMode.MOUNT_EXACT) {
                     findExternalProjectRoot(file, projectDir) ?: file
                 } else {
                     file
@@ -402,7 +424,7 @@ class ContextState(
                 if (!file.isDirectory) {
                     applyStateRecursively(file, ContextLevel.COMPLETE, checkIgnore = false, isExternal = true)
                     affectedFiles.add(file)
-                } else if (selectExternalDirs) {
+                } else if (externalDirMode == ExternalDirMode.MOUNT_AND_SELECT) {
                     collectAndSelectDir(file, isExternal = true)
                 }
             }
@@ -411,14 +433,22 @@ class ContextState(
         if (externalChanged) {
             syncExternalRootPaths()
         }
-        if (stage && affectedFiles.isNotEmpty()) {
+        return AddFilesResult(affectedFiles, externalChanged)
+    }
+
+    fun stageFiles(
+        files: Collection<VirtualFile>,
+        externalDirMode: ExternalDirMode = ExternalDirMode.MOUNT_PROJECT_ROOT,
+        clearStaged: Boolean = false
+    ): AddFilesResult {
+        val result = addFilesToContext(files, externalDirMode)
+        if (result.affectedFiles.isNotEmpty()) {
             if (clearStaged) {
                 stagedFiles.clear()
             }
-            stagedFiles.addAll(affectedFiles)
+            stagedFiles.addAll(result.affectedFiles)
         }
-
-        return StageFilesResult(affectedFiles, externalChanged)
+        return result
     }
 
     fun applyCommandContext(

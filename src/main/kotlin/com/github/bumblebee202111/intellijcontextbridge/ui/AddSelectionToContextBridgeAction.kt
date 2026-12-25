@@ -89,12 +89,7 @@ class AddSelectionToContextBridgeAction : DumbAwareAction() {
         contextState.scope.launch {
             val mentionPath = readAction {
                 contextState.ensureInitialized()
-                contextState.addOrStageFiles(
-                    files = listOf(file),
-                    stage = true,
-                    clearStaged = false,
-                    promoteDirsToProjectRoot = true
-                )
+                contextState.stageFiles(listOf(file))
                 contextState.getMentionPath(file)
             }
             contextState.notifyContextChanged()
