@@ -18,9 +18,14 @@ import javax.swing.Icon
 import javax.swing.JTree
 import javax.swing.tree.DefaultMutableTreeNode
 
+enum class TreeSection {
+    STAGED, SUGGESTED, PROJECT, EXTERNAL
+}
+
 data class NodeData(
     val file: VirtualFile?,
     val displayName: String,
+    val section: TreeSection,
     val isDirectory: Boolean = false,
     val isEmptyDirectory: Boolean = false,
     val maxLevel: ContextLevel = ContextLevel.COMPLETE,

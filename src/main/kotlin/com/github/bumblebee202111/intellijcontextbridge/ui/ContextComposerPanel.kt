@@ -108,7 +108,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         },
         onEditTurn = ::restoreTurnToComposer,
         onHistoryChanged = {
-            refreshUi(vfsStructureChanged = true, forceMainRebuild = true)
+            refreshUi()
         }
     )
 
@@ -151,7 +151,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         Disposer.register(this, treeManager)
 
         ContextChangeTracker(this, project, contextState) { vfsStructureChanged ->
-            refreshUi(vfsStructureChanged = vfsStructureChanged)
+            refreshUi(if (vfsStructureChanged) RefreshScope.VFS else RefreshScope.STATE_ONLY)
         }
 
         mainViewport.add(treeManager.content, VIEW_CONTEXT)
@@ -181,7 +181,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         }
         contextState.addContextChangeListener(this) {
             ApplicationManager.getApplication().invokeLater({
-                refreshUi(vfsStructureChanged = true, forceMainRebuild = true)
+                refreshUi(RefreshScope.VFS)
             }, ModalityState.nonModal())
         }
         contextState.addPromptInsertListener(this) { text ->
@@ -623,7 +623,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
             }
             ApplicationManager.getApplication().invokeLater({
                 chatTimelinePanel.refresh()
-                refreshUi(vfsStructureChanged = true, forceMainRebuild = true)
+                refreshUi(RefreshScope.VFS)
             }, ModalityState.nonModal())
         }
     }
@@ -745,8 +745,8 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         updateSendButtonState()
     }
 
-    fun refreshUi(vfsStructureChanged: Boolean = false, forceMainRebuild: Boolean = false) {
-        treeManager.requestRefresh(vfsStructureChanged = vfsStructureChanged, forceMainRebuild = forceMainRebuild)
+    fun refreshUi(scope: RefreshScope = RefreshScope.STATE_ONLY) {
+        treeManager.requestRefresh(scope)
     }
 
     override fun dispose() {

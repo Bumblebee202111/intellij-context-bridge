@@ -37,6 +37,7 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Icon
 import javax.swing.JComponent
 import javax.swing.JScrollPane
@@ -49,6 +50,10 @@ import javax.swing.tree.DefaultMutableTreeNode
 import javax.swing.tree.DefaultTreeModel
 import javax.swing.tree.TreePath
 
+enum class RefreshScope {
+    STATE_ONLY, MAIN_TREE, VFS
+}
+
 class ContextTreeManager(
     private val project: Project,
     private val contextState: ContextState,
@@ -56,10 +61,10 @@ class ContextTreeManager(
 ) : Disposable {
 
     companion object {
-        const val WORKSPACE_ROOT_NAME = "[Workspace]"
-        const val STAGED_ROOT_NAME = "Staged Context"
-        const val SUGGESTED_ROOT_NAME = "Suggested Context"
-        const val EXTERNAL_ROOT_NAME = "External Context"
+        private const val WORKSPACE_ROOT_NAME = "[Workspace]"
+        private const val STAGED_ROOT_NAME = "Staged Context"
+        private const val SUGGESTED_ROOT_NAME = "Suggested Context"
+        private const val EXTERNAL_ROOT_NAME = "External Context"
         private const val LOADING_NODE_TEXT = "Loading..."
 
         private val LINE_COL_SUFFIX_REGEX = Regex("""(?::\d+(?:[:-]\d+)?|#L\d+(?:-L?\d+)?)$""")
@@ -94,17 +99,13 @@ class ContextTreeManager(
     var showSelectedOnly: Boolean = false
         set(value) {
             field = value
-            requestRefresh(forceMainRebuild = true)
+            requestRefresh(RefreshScope.MAIN_TREE)
         }
 
     @Volatile
     private var lastDedupedFiles = emptySet<VirtualFile>()
 
-    @Volatile
-    private var vfsStructureDirty = true
-
-    @Volatile
-    private var mainTreeForceRebuild = true
+    private val pendingRefreshScope = AtomicReference(RefreshScope.VFS)
 
     private var lastSuggestions: Set<VirtualFile>? = null
     private var lastStagedFiles: Set<VirtualFile>? = null
@@ -138,15 +139,14 @@ class ContextTreeManager(
         setupPasteAction()
     }
 
-    fun requestRefresh(vfsStructureChanged: Boolean = false, forceMainRebuild: Boolean = false) {
-        if (vfsStructureChanged) vfsStructureDirty = true
-        if (forceMainRebuild) mainTreeForceRebuild = true
+    fun requestRefresh(scope: RefreshScope = RefreshScope.STATE_ONLY) {
+        pendingRefreshScope.updateAndGet { current -> maxOf(current, scope) }
         uiRefreshTimer.restart()
     }
 
     fun reset() {
         expandedLazyDirs.clear()
-        requestRefresh(vfsStructureChanged = true, forceMainRebuild = true)
+        requestRefresh(RefreshScope.VFS)
     }
 
     fun attachAndStageFiles(
@@ -156,18 +156,22 @@ class ContextTreeManager(
         contextState.scope.launch {
             val files = filesProvider()
             if (files.isEmpty()) return@launch
-            val changed = readAction {
+            val refreshScope = readAction {
                 val result = contextState.addOrStageFiles(
                     files = files,
                     stage = true,
                     clearStaged = false,
                     promoteDirsToProjectRoot = promoteDirsToProjectRoot
                 )
-                result.affectedFiles.isNotEmpty() || result.externalRootsChanged
+                when {
+                    result.externalRootsChanged -> RefreshScope.VFS
+                    result.affectedFiles.isNotEmpty() -> RefreshScope.MAIN_TREE
+                    else -> null
+                }
             }
-            if (changed) {
+            if (refreshScope != null) {
                 ApplicationManager.getApplication().invokeLater({
-                    requestRefresh(vfsStructureChanged = true, forceMainRebuild = true)
+                    requestRefresh(refreshScope)
                 }, ModalityState.nonModal())
             }
         }
@@ -299,7 +303,7 @@ class ContextTreeManager(
                     expandedLazyDirs.add(dir.path)
                 }
                 if (data.isLazyPlaceholder) {
-                    loadLazyDirectoryNode(node, dir, isExternalPath(event.path))
+                    loadLazyDirectoryNode(node, dir, data.section == TreeSection.EXTERNAL)
                 }
             }
 
@@ -356,14 +360,14 @@ class ContextTreeManager(
         }
     }
 
-    private fun applyNodeStateAsync(action: () -> Boolean) {
+    private fun applyNodeStateAsync(action: () -> RefreshScope) {
         contextState.scope.launch {
-            val structureChanged = readAction {
+            val scope = readAction {
                 action()
             }
             ApplicationManager.getApplication().invokeLater({
                 tree.repaint()
-                requestRefresh(vfsStructureChanged = structureChanged, forceMainRebuild = structureChanged)
+                requestRefresh(scope)
             }, ModalityState.nonModal())
         }
     }
@@ -430,14 +434,12 @@ class ContextTreeManager(
 
                 if (levelResolver != null) {
                     applyNodeStateAsync {
-                        var structureChanged = false
+                        var scope = RefreshScope.STATE_ONLY
                         for (path in paths) {
                             val node = path.lastPathComponent as? DefaultMutableTreeNode ?: continue
-                            if (applyStateToNode(node, levelResolver(node))) {
-                                structureChanged = true
-                            }
+                            scope = maxOf(scope, applyStateToNode(node, levelResolver(node)))
                         }
-                        structureChanged
+                        scope
                     }
                     e.consume()
                 }
@@ -456,8 +458,9 @@ class ContextTreeManager(
             val suggestions = ContextSuggestionEngine.calculateSuggestions(project, contextState)
             val newDedupedFiles = PayloadGenerator.findDedupedFiles(project, contextState)
 
+            val refreshScope = pendingRefreshScope.get()
+            val shouldRefreshVfs = refreshScope == RefreshScope.VFS
             val projectDir = readAction { project.guessProjectDir() }
-            val shouldRefreshVfs = vfsStructureDirty
             if (shouldRefreshVfs && onVfsRefreshed != null) {
                 readAction {
                     onVfsRefreshed.invoke(projectDir, contextState.externalRoots)
@@ -466,7 +469,7 @@ class ContextTreeManager(
 
             clearCache()
 
-            val shouldRebuildMainTree = shouldRefreshVfs || mainTreeForceRebuild || showSelectedOnly
+            val shouldRebuildMainTree = refreshScope >= RefreshScope.MAIN_TREE || showSelectedOnly
             val (projectNode, externalNode) = if (shouldRebuildMainTree) {
                 readAction {
                     val selectedAncestors = collectSelectedAncestors()
@@ -497,12 +500,7 @@ class ContextTreeManager(
             }
 
             ApplicationManager.getApplication().invokeLater({
-                if (shouldRefreshVfs) {
-                    vfsStructureDirty = false
-                }
-                if (shouldRebuildMainTree) {
-                    mainTreeForceRebuild = false
-                }
+                pendingRefreshScope.compareAndSet(refreshScope, RefreshScope.STATE_ONLY)
 
                 lastDedupedFiles = newDedupedFiles
 
@@ -591,46 +589,51 @@ class ContextTreeManager(
         return result
     }
 
-    private fun isNodeInSection(node: DefaultMutableTreeNode, sectionName: String): Boolean {
-        val pathNodes = node.path
-        if (pathNodes.size < 2) return false
-        val sectionNode = pathNodes[1] as? DefaultMutableTreeNode ?: return false
-        return (sectionNode.userObject as? NodeData)?.displayName == sectionName
-    }
-
-    private fun isExternalPath(path: TreePath): Boolean {
-        val sectionNode = path.path.getOrNull(1) as? DefaultMutableTreeNode ?: return false
-        return (sectionNode.userObject as? NodeData)?.displayName == EXTERNAL_ROOT_NAME
-    }
-
-    private fun applyStateToNode(node: DefaultMutableTreeNode, level: ContextLevel): Boolean {
-        val nodeData = node.userObject as? NodeData ?: return false
+    private fun applyStateToNode(node: DefaultMutableTreeNode, level: ContextLevel): RefreshScope {
+        val nodeData = node.userObject as? NodeData ?: return RefreshScope.STATE_ONLY
         val file = nodeData.file
         val currentLevel = getComputedLevel(node)
-        var structureChanged = false
 
         if (level == ContextLevel.NONE && currentLevel == ContextLevel.NONE) {
-            if (isNodeInSection(node, STAGED_ROOT_NAME)) {
-                if (file != null && contextState.removeStagedFile(file)) {
-                    structureChanged = true
-                } else if (file == null && nodeData.displayName == STAGED_ROOT_NAME && contextState.clearStagedFiles()) {
-                    structureChanged = true
+            val scope = when (nodeData.section) {
+                TreeSection.STAGED -> {
+                    val changed = if (file != null) {
+                        contextState.removeStagedFile(file)
+                    } else {
+                        contextState.clearStagedFiles()
+                    }
+                    if (changed) nodeStateCache.clear()
+                    RefreshScope.STATE_ONLY
                 }
-            } else {
-                if (file != null && contextState.removeExternalRoot(file)) {
-                    structureChanged = true
-                } else if (file == null && nodeData.displayName == EXTERNAL_ROOT_NAME && contextState.clearExternalRoots()) {
-                    structureChanged = true
+                TreeSection.EXTERNAL -> {
+                    val changed = if (file != null) {
+                        contextState.removeExternalRoot(file)
+                    } else {
+                        contextState.clearExternalRoots()
+                    }
+                    if (changed) {
+                        nodeStateCache.clear()
+                        RefreshScope.VFS
+                    } else {
+                        RefreshScope.STATE_ONLY
+                    }
                 }
+                TreeSection.PROJECT, TreeSection.SUGGESTED -> RefreshScope.STATE_ONLY
             }
+            return scope
         }
 
+        var scope = RefreshScope.STATE_ONLY
         if (file == null || nodeData.isDirectory) {
             val targetIsExcluded = nodeData.isExcluded
-            val isFlatGroup = file == null && (nodeData.displayName == STAGED_ROOT_NAME || nodeData.displayName == SUGGESTED_ROOT_NAME)
+            val isFlatGroup = file == null && (nodeData.section == TreeSection.STAGED || nodeData.section == TreeSection.SUGGESTED)
             if (nodeData.isLazyPlaceholder && file != null) {
-                contextState.applyStateRecursively(file, level, checkIgnore = false)
-                structureChanged = true
+                if (level == ContextLevel.NONE) {
+                    clearDescendantSelections(file)
+                } else {
+                    contextState.applyStateRecursively(file, level, checkIgnore = false)
+                    scope = RefreshScope.MAIN_TREE
+                }
             } else {
                 fun applySubtree(current: DefaultMutableTreeNode) {
                     val data = current.userObject as? NodeData ?: return
@@ -638,10 +641,12 @@ class ContextTreeManager(
                         return
                     }
                     if (data.isLazyPlaceholder) {
-                        if ((level == ContextLevel.NONE || targetIsExcluded) && data.file != null) {
-                            contextState.applyStateRecursively(data.file, level, checkIgnore = false)
-                            if (level != ContextLevel.NONE) {
-                                structureChanged = true
+                        if (data.file != null) {
+                            if (level == ContextLevel.NONE) {
+                                clearDescendantSelections(data.file)
+                            } else if (targetIsExcluded) {
+                                contextState.applyStateRecursively(data.file, level, checkIgnore = false)
+                                scope = maxOf(scope, RefreshScope.MAIN_TREE)
                             }
                         }
                         return
@@ -662,7 +667,13 @@ class ContextTreeManager(
             contextState.applyStateRecursively(file, level, checkIgnore = false)
         }
         nodeStateCache.clear()
-        return structureChanged
+        return scope
+    }
+
+    private fun clearDescendantSelections(dir: VirtualFile) {
+        contextState.fileStates.keys.removeIf { selected ->
+            VfsUtilCore.isAncestor(dir, selected, false)
+        }
     }
 
     private fun getFileLocationHint(projectDir: VirtualFile?, file: VirtualFile): String? {
@@ -675,6 +686,7 @@ class ContextTreeManager(
     }
 
     private fun buildFlatFileGroupNode(
+        section: TreeSection,
         title: String,
         icon: Icon,
         projectDir: VirtualFile?,
@@ -688,6 +700,7 @@ class ContextTreeManager(
             NodeData(
                 file = null,
                 displayName = title,
+                section = section,
                 isDirectory = true,
                 isEmptyDirectory = false,
                 maxLevel = ContextLevel.COMPLETE,
@@ -707,6 +720,7 @@ class ContextTreeManager(
                     NodeData(
                         file = file,
                         displayName = file.name,
+                        section = section,
                         isDirectory = false,
                         isEmptyDirectory = false,
                         maxLevel = maxLevel,
@@ -726,6 +740,7 @@ class ContextTreeManager(
         stagedFiles: Set<VirtualFile>
     ): DefaultMutableTreeNode? {
         return buildFlatFileGroupNode(
+            section = TreeSection.STAGED,
             title = STAGED_ROOT_NAME,
             icon = AllIcons.Nodes.ConfigFolder,
             projectDir = projectDir,
@@ -738,6 +753,7 @@ class ContextTreeManager(
         suggestions: Set<VirtualFile>
     ): DefaultMutableTreeNode? {
         return buildFlatFileGroupNode(
+            section = TreeSection.SUGGESTED,
             title = SUGGESTED_ROOT_NAME,
             icon = AllIcons.Actions.IntentionBulb,
             projectDir = projectDir,
@@ -773,6 +789,7 @@ class ContextTreeManager(
             NodeData(
                 file = projectDir,
                 displayName = projectDir.name,
+                section = TreeSection.PROJECT,
                 isDirectory = true,
                 isEmptyDirectory = true,
                 maxLevel = ContextLevel.SKELETON,
@@ -826,6 +843,7 @@ class ContextTreeManager(
                             NodeData(
                                 file = extRoot,
                                 displayName = extRoot.name,
+                                section = TreeSection.EXTERNAL,
                                 isDirectory = false,
                                 isEmptyDirectory = false,
                                 maxLevel = maxLevel,
@@ -844,6 +862,7 @@ class ContextTreeManager(
             NodeData(
                 file = null,
                 displayName = EXTERNAL_ROOT_NAME,
+                section = TreeSection.EXTERNAL,
                 isDirectory = true,
                 isEmptyDirectory = false,
                 maxLevel = ContextLevel.COMPLETE,
@@ -864,6 +883,7 @@ class ContextTreeManager(
         selectedAncestors: Set<VirtualFile>
     ): List<DefaultMutableTreeNode> {
         val validChildNodes = mutableListOf<DefaultMutableTreeNode>()
+        val section = if (isExternal) TreeSection.EXTERNAL else TreeSection.PROJECT
 
         for (child in visibleChildren) {
             ProgressManager.checkCanceled()
@@ -888,6 +908,7 @@ class ContextTreeManager(
                         NodeData(
                             file = child,
                             displayName = child.name,
+                            section = section,
                             isDirectory = false,
                             isEmptyDirectory = false,
                             maxLevel = maxLevel,
@@ -914,6 +935,7 @@ class ContextTreeManager(
         ProgressManager.checkCanceled()
         if (!isRoot && FileFilterUtil.isHiddenFromTree(dir)) return null
 
+        val section = if (isExternal) TreeSection.EXTERNAL else TreeSection.PROJECT
         val isDirExcluded = isExcludedContext || (!isRoot && FileFilterUtil.isBulkExcluded(project, dir, isExternal))
         val dirIcon = if (!isExternal && FileFilterUtil.isProjectExcluded(project, dir)) {
             AllIcons.Modules.ExcludeRoot
@@ -931,6 +953,7 @@ class ContextTreeManager(
                     NodeData(
                         file = dir,
                         displayName = dir.name,
+                        section = section,
                         isDirectory = true,
                         isEmptyDirectory = !hasVisibleChildren,
                         maxLevel = if (hasVisibleChildren) ContextLevel.COMPLETE else ContextLevel.SKELETON,
@@ -979,6 +1002,7 @@ class ContextTreeManager(
             NodeData(
                 file = dir,
                 displayName = dir.name,
+                section = section,
                 isDirectory = true,
                 isEmptyDirectory = isEmptyDir,
                 maxLevel = if (isEmptyDir) ContextLevel.SKELETON else ContextLevel.COMPLETE,
@@ -1058,20 +1082,10 @@ class ContextTreeManager(
     }
 
     private fun getPathKey(path: TreePath): String? {
-        val components = path.path
-        if (components.size < 2) return null
-        val topNode = components[1] as? DefaultMutableTreeNode ?: return null
-        val topData = topNode.userObject as? NodeData
-        val sectionPrefix = when (topData?.displayName) {
-            STAGED_ROOT_NAME -> "STAGED"
-            SUGGESTED_ROOT_NAME -> "SUG"
-            EXTERNAL_ROOT_NAME -> "EXT"
-            else -> "PROJ"
-        }
         val lastNode = path.lastPathComponent as? DefaultMutableTreeNode ?: return null
         val lastData = lastNode.userObject as? NodeData ?: return null
         val nodeId = lastData.file?.path ?: lastData.displayName
-        return "$sectionPrefix:$nodeId"
+        return "${lastData.section.name}:$nodeId"
     }
 
     private fun getExpandedKeys(tree: Tree): Set<String> {
