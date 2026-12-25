@@ -18,7 +18,6 @@ import com.intellij.openapi.components.service
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import kotlinx.coroutines.launch
-import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -160,8 +159,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
     fun sendPayload(payload: AiPayload): Boolean {
         val tabId = activeTabId ?: return false
         if (!isBoundTabConnected()) return false
-        val jsonString = Json.encodeToString(payload)
-        server.sendToTab(tabId, jsonString)
+        server.sendPayload(tabId, payload)
         return true
     }
 
@@ -246,8 +244,7 @@ class BridgeSessionService(private val project: Project) : Disposable {
         val dtos = commands
             .filterNot { it.promptBody.contains("{{vcs_diff}}") }
             .map { SyncCommand(it.name, it.description, it.mode.name, it.promptBody) }
-        val json = Json.encodeToString(dtos)
-        server.sendToTab(tabId, "[COMMANDS]$json")
+        server.sendCommands(tabId, dtos)
     }
 
     private fun notifyStateChanged() {

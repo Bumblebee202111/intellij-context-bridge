@@ -1,5 +1,7 @@
 package com.github.bumblebee202111.intellijcontextbridge.server
 
+import com.github.bumblebee202111.intellijcontextbridge.commands.SyncCommand
+import com.github.bumblebee202111.intellijcontextbridge.context.core.AiPayload
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.thisLogger
@@ -15,11 +17,17 @@ import io.ktor.server.websocket.*
 import io.ktor.websocket.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.collections.remove
 import kotlin.time.Duration.Companion.seconds
 
 data class BrowserTab(
@@ -46,6 +54,7 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
 
     private val started = AtomicBoolean(false)
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
+    private val json = Json { ignoreUnknownKeys = true }
 
     private val activeTabs = ConcurrentHashMap<String, BrowserTab>()
     private val tabSessions = ConcurrentHashMap<String, DefaultWebSocketServerSession>()
@@ -77,7 +86,21 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
     }
 
     fun sendDiagnosticRun(tabId: String) {
-        sendToTab(tabId, "[DIAGNOSTIC_RUN]")
+        sendEnvelope(tabId, buildJsonObject { put("type", "diagnostic_run") })
+    }
+
+    fun sendPayload(tabId: String, payload: AiPayload) {
+        sendEnvelope(tabId, buildJsonObject {
+            put("type", "payload")
+            put("payload", json.encodeToJsonElement(payload))
+        })
+    }
+
+    fun sendCommands(tabId: String, commands: List<SyncCommand>) {
+        sendEnvelope(tabId, buildJsonObject {
+            put("type", "commands")
+            put("commands", json.encodeToJsonElement(commands))
+        })
     }
 
     fun getActiveTabs(): List<BrowserTab> = activeTabs.values.toList()
@@ -95,7 +118,10 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
         if (previous != null && previous.ownerId != ownerId) {
             previous.onRevoked()
         }
-        sendToTab(tabId, "[BOUND]|$projectName")
+        sendEnvelope(tabId, buildJsonObject {
+            put("type", "bound")
+            put("projectName", projectName)
+        })
     }
 
     fun releaseTab(tabId: String, ownerId: String) {
@@ -109,7 +135,7 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
             }
         }
         if (released) {
-            sendToTab(tabId, "[UNBOUND]")
+            sendEnvelope(tabId, buildJsonObject { put("type", "unbound") })
         }
     }
 
@@ -171,26 +197,34 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
                                     for (frame in incoming) {
                                         if (frame is Frame.Text) {
                                             val text = frame.readText()
+                                            val envelope = runCatching {
+                                                json.parseToJsonElement(text) as? JsonObject
+                                            }.getOrNull() ?: continue
 
-                                            if (text.startsWith("[HANDSHAKE]")) {
-                                                val parts = text.removePrefix("[HANDSHAKE]").split("|", limit = 3)
-                                                if (parts.size == 3) {
-                                                    currentTabId = parts[0]
-                                                    val tab = BrowserTab(parts[0], parts[1], parts[2])
-                                                    activeTabs[parts[0]] = tab
-                                                    tabSessions[parts[0]] = this@webSocket
+                                            when (envelope["type"]?.jsonPrimitive?.contentOrNull) {
+                                                "handshake" -> {
+                                                    val tabId = envelope["tabId"]?.jsonPrimitive?.contentOrNull ?: continue
+                                                    val pathname = envelope["pathname"]?.jsonPrimitive?.contentOrNull ?: continue
+                                                    val title = envelope["title"]?.jsonPrimitive?.contentOrNull ?: continue
+                                                    currentTabId = tabId
+                                                    val tab = BrowserTab(tabId, pathname, title)
+                                                    activeTabs[tabId] = tab
+                                                    tabSessions[tabId] = this@webSocket
                                                     notifyTabsChanged()
 
                                                     handshakeListeners.forEach { it.invoke(tab) }
                                                 }
-                                            } else if (text.startsWith("[DIAGNOSTIC_RESULT]")) {
-                                                val json = text.removePrefix("[DIAGNOSTIC_RESULT]")
-                                                currentTabId?.let { tabId ->
-                                                    diagnosticListeners.forEach { it.invoke(tabId, json) }
+                                                "diagnostic_result" -> {
+                                                    val reportJson = envelope["report"]?.toString() ?: continue
+                                                    currentTabId?.let { tabId ->
+                                                        diagnosticListeners.forEach { it.invoke(tabId, reportJson) }
+                                                    }
                                                 }
-                                            } else {
-                                                currentTabId?.let { tabId ->
-                                                    messageListeners.forEach { it.invoke(tabId, text) }
+                                                "response" -> {
+                                                    val markdown = envelope["markdown"]?.jsonPrimitive?.contentOrNull ?: continue
+                                                    currentTabId?.let { tabId ->
+                                                        messageListeners.forEach { it.invoke(tabId, markdown) }
+                                                    }
                                                 }
                                             }
                                         }
@@ -224,12 +258,13 @@ class ContextBridgeServer(private val scope: CoroutineScope) : Disposable {
         tabsListeners.forEach { it.invoke(tabs) }
     }
 
-    fun sendToTab(tabId: String, message: String) {
+    private fun sendEnvelope(tabId: String, envelope: JsonObject) {
         val session = tabSessions[tabId]
         if (session != null) {
+            val payload = envelope.toString()
             scope.launch {
                 try {
-                    session.send(message)
+                    session.send(payload)
                 } catch (e: Exception) {
                     thisLogger().warn("Failed to send message to tab $tabId")
                 }

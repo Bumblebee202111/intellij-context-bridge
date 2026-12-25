@@ -15,13 +15,15 @@
 
     const win = unsafeWindow || window;
 
-    win.__cbActive = false;
-    win.__cbInterceptedText = null;
-    win.__cbCurrentMode = 'ASK';
-    win.__cbCommands = [];
-    win.__cbIsBound = false;
-    win.__cbIsBridgeChat = false;
-    win.__cbProjectName = 'IntelliJ';
+    const state = {
+        captureActive: false,
+        interceptedText: null,
+        currentMode: 'ASK',
+        commands: [],
+        isBound: false,
+        isBridgeChat: false,
+        projectName: 'IntelliJ'
+    };
 
     const FLASH_MODEL_ID = 'gemini-3.8-flash';
     const PORTS = Array.from({length: 10}, (_, i) => 37373 + i);
@@ -37,8 +39,8 @@
     // --- CLIPBOARD INTERCEPTORS ---
 
     function recordInterceptedText(text) {
-        if (!win.__cbActive || !text) return;
-        win.__cbInterceptedText = text;
+        if (!state.captureActive || !text) return;
+        state.interceptedText = text;
         if (captureResolve) {
             const resolve = captureResolve;
             captureResolve = null;
@@ -48,7 +50,7 @@
 
     const origSelect = win.HTMLTextAreaElement.prototype.select;
     win.HTMLTextAreaElement.prototype.select = function () {
-        if (win.__cbActive && this.value) {
+        if (state.captureActive && this.value) {
             recordInterceptedText(this.value);
         }
         return origSelect.apply(this, arguments);
@@ -56,13 +58,13 @@
 
     const origExec = win.document.execCommand;
     win.document.execCommand = function (command) {
-        if (win.__cbActive && command.toLowerCase() === 'copy') {
+        if (state.captureActive && command.toLowerCase() === 'copy') {
             const activeEl = win.document.activeElement;
             const text = activeEl && (activeEl.tagName === 'TEXTAREA' || activeEl.tagName === 'INPUT')
                 ? activeEl.value.substring(activeEl.selectionStart, activeEl.selectionEnd)
                 : win.getSelection().toString();
             recordInterceptedText(text);
-            if (win.__cbInterceptedText) return true;
+            if (state.interceptedText) return true;
         }
         return origExec.apply(this, arguments);
     };
@@ -70,7 +72,7 @@
     if (win.navigator && win.navigator.clipboard) {
         const origWriteText = win.navigator.clipboard.writeText.bind(win.navigator.clipboard);
         win.navigator.clipboard.writeText = async function (text) {
-            if (win.__cbActive) {
+            if (state.captureActive) {
                 recordInterceptedText(text);
                 return;
             }
@@ -80,12 +82,12 @@
         if (win.navigator.clipboard.write) {
             const origWrite = win.navigator.clipboard.write.bind(win.navigator.clipboard);
             win.navigator.clipboard.write = async function (items) {
-                if (win.__cbActive && Array.isArray(items)) {
+                if (state.captureActive && Array.isArray(items)) {
                     for (const item of items) {
                         if (item.types && item.types.includes('text/plain')) {
                             const blob = await item.getType('text/plain');
                             recordInterceptedText(await blob.text());
-                            if (win.__cbInterceptedText) return;
+                            if (state.interceptedText) return;
                         }
                     }
                 }
@@ -180,27 +182,27 @@
     function updateStatusPill() {
         if (isToastActive) return;
         let connected = Array.from(activeSockets.values()).some(ws => ws.readyState === WebSocket.OPEN);
-        let modeText = win.__cbIsBridgeChat ? '⚡ Bridge' : '💬 Normal';
+        let modeText = state.isBridgeChat ? '⚡ Bridge' : ' Normal';
 
-        if (connected && win.__cbIsBound) {
-            renderStatusPill(`🎯 ${win.__cbProjectName} (${modeText})`, 'var(--color-v3-accent-4)');
-        } else if (connected && !win.__cbIsBound) {
-            renderStatusPill(`🔗 Standby (${modeText})`, 'var(--color-v3-outline-var)');
+        if (connected && state.isBound) {
+            renderStatusPill(` ${state.projectName} (${modeText})`, 'var(--color-v3-accent-4)');
+        } else if (connected && !state.isBound) {
+            renderStatusPill(` Standby (${modeText})`, 'var(--color-v3-outline-var)');
         } else {
-            renderStatusPill(`🔌 Disconnected (${modeText})`, 'var(--color-v3-accent-3)');
+            renderStatusPill(` Disconnected (${modeText})`, 'var(--color-v3-accent-3)');
         }
     }
 
     function applyBoundStateToButton(btn) {
-        if (win.__cbIsBound) {
-            btn.textContent = `✨ Send to ${win.__cbProjectName}`;
+        if (state.isBound) {
+            btn.textContent = `✨ Send to ${state.projectName}`;
             btn.style.background = 'var(--color-v3-surface-container)';
             btn.style.color = 'var(--color-v3-text)';
             btn.style.borderColor = 'var(--color-v3-outline)';
             btn.style.opacity = '1';
             btn.style.pointerEvents = 'auto';
         } else {
-            btn.textContent = '🚫 IDE Not Bound';
+            btn.textContent = ' IDE Not Bound';
             btn.style.background = 'transparent';
             btn.style.color = 'var(--color-v3-text-disable)';
             btn.style.borderColor = 'var(--color-v3-outline-var)';
@@ -213,12 +215,17 @@
         document.querySelectorAll('.cb-send-to-ide-btn').forEach(applyBoundStateToButton);
     }
 
-    function sendToIde(text) {
-        if (!win.__cbIsBound || boundPort === null) return;
-        const ws = activeSockets.get(boundPort);
+    function sendWs(ws, message) {
         if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(text);
+            ws.send(JSON.stringify(message));
+            return true;
         }
+        return false;
+    }
+
+    function sendToIde(text) {
+        if (!state.isBound || boundPort === null) return false;
+        return sendWs(activeSockets.get(boundPort), {type: 'response', markdown: text});
     }
 
     // --- MAIN INITIALIZATION ---
@@ -344,22 +351,22 @@
                         }
 
                         const copyBtn = copyIcon.closest('button') || copyIcon;
-                        win.__cbActive = true;
-                        win.__cbInterceptedText = null;
+                        state.captureActive = true;
+                        state.interceptedText = null;
 
                         const captured = new Promise((resolve) => {
                             captureResolve = resolve;
                             setTimeout(() => {
                                 if (captureResolve === resolve) {
                                     captureResolve = null;
-                                    resolve(win.__cbInterceptedText);
+                                    resolve(state.interceptedText);
                                 }
                             }, 2000);
                         });
 
                         copyBtn.click();
                         const text = await captured;
-                        win.__cbActive = false;
+                        state.captureActive = false;
 
                         const backdrop = document.querySelector('.cdk-overlay-backdrop');
                         if (backdrop) backdrop.click();
@@ -519,8 +526,8 @@
                         this.lastAppliedCommandsKey = currentKey;
                         if (appliedCommands.length > 0) {
                             const targetMode = appliedCommands.some(c => c.mode === 'EDIT') ? 'EDIT' : 'ASK';
-                            if (win.__cbCurrentMode !== targetMode) {
-                                win.__cbCurrentMode = targetMode;
+                            if (state.currentMode !== targetMode) {
+                                state.currentMode = targetMode;
                                 AIStudioDOM.Injections.updateToggleStyles();
                             }
                         }
@@ -553,7 +560,7 @@
                     while (remainingPrompt.length > 0) {
                         const match = remainingPrompt.match(commandRegex);
                         if (!match) break;
-                        const cmd = (win.__cbCommands || []).find(c => c.name === match[1]);
+                        const cmd = state.commands.find(c => c.name === match[1]);
                         if (!cmd) break;
                         appliedCommands.push(cmd);
                         remainingPrompt = remainingPrompt.substring(match[0].length).trimStart();
@@ -568,7 +575,7 @@
 
                     this.syncModeFromCommands(val);
                     const {appliedCommands, remainingPrompt} = this.parseLeadingCommands(val);
-                    const mode = win.__cbCurrentMode || 'ASK';
+                    const mode = state.currentMode || 'ASK';
 
                     let wrapped = "";
                     if (appliedCommands.length > 0) {
@@ -749,10 +756,10 @@
                     }
                 },
                 updateToggleStyles() {
-                    document.body.classList.toggle('cb-is-bridge-chat', Boolean(win.__cbIsBridgeChat));
+                    document.body.classList.toggle('cb-is-bridge-chat', Boolean(state.isBridgeChat));
                     const toggleContainer = document.getElementById('cb-mode-toggle');
                     if (toggleContainer) {
-                        toggleContainer.style.display = win.__cbIsBridgeChat ? 'flex' : 'none';
+                        toggleContainer.style.display = state.isBridgeChat ? 'flex' : 'none';
                     }
 
                     const askBtn = document.getElementById('cb-mode-ask');
@@ -762,8 +769,8 @@
                     const activeStyle = 'background: var(--color-v3-button-container-accent); color: var(--color-v3-text-on-button); border: 1px solid var(--color-v3-outline); border-radius: 12px; padding: 4px 12px; cursor: pointer; font-weight: 500; transition: all 0.2s;';
                     const inactiveStyle = 'background: transparent; color: var(--color-v3-text-var); border: 1px solid var(--color-v3-outline-var); border-radius: 12px; padding: 4px 12px; cursor: pointer; font-weight: 400; transition: all 0.2s;';
 
-                    askBtn.style.cssText = win.__cbCurrentMode === 'ASK' ? activeStyle : inactiveStyle;
-                    editBtn.style.cssText = win.__cbCurrentMode === 'EDIT' ? activeStyle : inactiveStyle;
+                    askBtn.style.cssText = state.currentMode === 'ASK' ? activeStyle : inactiveStyle;
+                    editBtn.style.cssText = state.currentMode === 'EDIT' ? activeStyle : inactiveStyle;
                 },
                 injectModeToggle() {
                     if (document.getElementById('cb-mode-toggle')) return;
@@ -776,16 +783,16 @@
                     const toggleContainer = document.createElement('div');
                     toggleContainer.id = 'cb-mode-toggle';
                     toggleContainer.style.cssText = `
-                        display: ${win.__cbIsBridgeChat ? 'flex' : 'none'}; gap: 8px;
+                        display: ${state.isBridgeChat ? 'flex' : 'none'}; gap: 8px;
                         font-family: Inter, sans-serif; font-size: 13px; position: relative;
                     `;
 
                     const askBtn = document.createElement('button');
                     askBtn.id = 'cb-mode-ask';
-                    askBtn.textContent = '💬 Ask';
+                    askBtn.textContent = ' Ask';
                     askBtn.onclick = (e) => {
                         e.preventDefault();
-                        win.__cbCurrentMode = 'ASK';
+                        state.currentMode = 'ASK';
                         this.updateToggleStyles();
                     };
 
@@ -794,7 +801,7 @@
                     editBtn.textContent = '⚡ Edit';
                     editBtn.onclick = (e) => {
                         e.preventDefault();
-                        win.__cbCurrentMode = 'EDIT';
+                        state.currentMode = 'EDIT';
                         this.updateToggleStyles();
                     };
 
@@ -861,7 +868,7 @@
                 },
                 injectTurnButtons() {
                     const allModelTurns = document.querySelectorAll('.chat-turn-container.model');
-                    if (!win.__cbIsBridgeChat) {
+                    if (!state.isBridgeChat) {
                         document.querySelectorAll('.cb-send-to-ide-btn').forEach(btn => btn.style.display = 'none');
                         allModelTurns.forEach(turn => turn.classList.remove('cb-latest-turn'));
                         return;
@@ -898,10 +905,10 @@
                         applyBoundStateToButton(sendBtn);
 
                         sendBtn.onmouseover = () => {
-                            if (win.__cbIsBound) sendBtn.style.background = 'var(--color-v3-hover)';
+                            if (state.isBound) sendBtn.style.background = 'var(--color-v3-hover)';
                         };
                         sendBtn.onmouseout = () => {
-                            sendBtn.style.background = win.__cbIsBound ? 'var(--color-v3-surface-container)' : 'transparent';
+                            sendBtn.style.background = state.isBound ? 'var(--color-v3-surface-container)' : 'transparent';
                         };
 
                         sendBtn.addEventListener('click', async (e) => {
@@ -914,8 +921,7 @@
                             sendBtn.style.borderColor = 'var(--color-v3-accent-1)';
 
                             const text = await AIStudioDOM.Chat.extractViaNativeCopy(turn);
-                            if (text) {
-                                sendToIde(text);
+                            if (text && sendToIde(text)) {
                                 sendBtn.textContent = '✅ Sent to IDE';
                                 sendBtn.style.color = 'var(--color-v3-accent-4)';
                                 sendBtn.style.borderColor = 'var(--color-v3-accent-4)';
@@ -944,8 +950,8 @@
                         const subtitle = sysCard?.querySelector('.subtitle');
                         if (subtitle) {
                             const isBridge = subtitle.textContent.includes('expert AI coding assistant');
-                            if (win.__cbIsBridgeChat !== isBridge) {
-                                win.__cbIsBridgeChat = isBridge;
+                            if (state.isBridgeChat !== isBridge) {
+                                state.isBridgeChat = isBridge;
                                 this.updateToggleStyles();
                                 updateStatusPill();
                             }
@@ -994,7 +1000,7 @@
                                 if (activeTurn && !activeTurn.querySelector('button[aria-label="Good response"]')) {
                                     syncedTurns.delete(activeTurn);
                                 }
-                            } else if (sawWebGeneration && win.__cbIsBridgeChat && win.__cbIsBound) {
+                            } else if (sawWebGeneration && state.isBridgeChat && state.isBound) {
                                 const turns = document.querySelectorAll('.chat-turn-container.model');
                                 const lastTurn = turns[turns.length - 1];
                                 if (lastTurn &&
@@ -1114,9 +1120,7 @@
                     const totalDuration = Math.round(performance.now() - totalStart);
                     const report = {totalDurationMs: totalDuration, steps};
 
-                    if (ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send("[DIAGNOSTIC_RESULT]" + JSON.stringify(report));
-                    }
+                    sendWs(ws, {type: 'diagnostic_result', report});
                     showToast('✅ Diagnostics Complete', 'var(--color-v3-accent-4)', 3000);
                 }
             }
@@ -1125,9 +1129,7 @@
         AIStudioDOM.Injections.initSuggestionBox();
         AIStudioDOM.Injections.startObservers((currentPathname, currentTitle) => {
             activeSockets.forEach(ws => {
-                if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(`[HANDSHAKE]${tabId}|${currentPathname}|${currentTitle}`);
-                }
+                sendWs(ws, {type: 'handshake', tabId, pathname: currentPathname, title: currentTitle});
             });
         });
 
@@ -1144,50 +1146,60 @@
 
                         ws.onopen = () => {
                             wasOpen = true;
-                            ws.send(`[HANDSHAKE]${tabId}|${currentPathname}|${currentTitle}`);
+                            sendWs(ws, {type: 'handshake', tabId, pathname: currentPathname, title: currentTitle});
                             updateStatusPill();
                         };
 
                         ws.onmessage = (event) => {
-                            if (event.data.startsWith('[BOUND]')) {
-                                win.__cbIsBound = true;
-                                boundPort = port;
-                                const parts = event.data.split('|', 2);
-                                if (parts.length > 1 && parts[1].trim() !== '') {
-                                    win.__cbProjectName = parts[1].trim();
-                                }
-                                updateStatusPill();
-                                updateUiElements();
+                            let msg;
+                            try {
+                                msg = JSON.parse(event.data);
+                            } catch (e) {
                                 return;
                             }
-                            if (event.data === '[UNBOUND]') {
-                                if (boundPort === null || boundPort === port) {
-                                    boundPort = null;
-                                    win.__cbIsBound = false;
-                                    win.__cbProjectName = 'IntelliJ';
-                                    win.__cbCommands = [];
+                            if (!msg || typeof msg.type !== 'string') return;
+
+                            switch (msg.type) {
+                                case 'bound': {
+                                    state.isBound = true;
+                                    boundPort = port;
+                                    const name = typeof msg.projectName === 'string' ? msg.projectName.trim() : '';
+                                    if (name !== '') {
+                                        state.projectName = name;
+                                    }
                                     updateStatusPill();
                                     updateUiElements();
+                                    break;
                                 }
-                                return;
-                            }
-                            if (event.data.startsWith('[COMMANDS]')) {
-                                if (!win.__cbIsBound || boundPort === port) {
-                                    try {
-                                        win.__cbCommands = JSON.parse(event.data.substring(10));
-                                    } catch (e) {
+                                case 'unbound':
+                                    if (boundPort === null || boundPort === port) {
+                                        boundPort = null;
+                                        state.isBound = false;
+                                        state.projectName = 'IntelliJ';
+                                        state.commands = [];
+                                        updateStatusPill();
+                                        updateUiElements();
                                     }
-                                }
-                                return;
+                                    break;
+                                case 'commands':
+                                    if (!state.isBound || boundPort === port) {
+                                        if (Array.isArray(msg.commands)) {
+                                            state.commands = msg.commands;
+                                        }
+                                    }
+                                    break;
+                                case 'diagnostic_run':
+                                    AIStudioDOM.Diagnostics.run(ws);
+                                    break;
+                                case 'payload':
+                                    if (boundPort === null) {
+                                        boundPort = port;
+                                    }
+                                    if (msg.payload) {
+                                        handleIncomingPayload(msg.payload);
+                                    }
+                                    break;
                             }
-                            if (event.data === '[DIAGNOSTIC_RUN]') {
-                                AIStudioDOM.Diagnostics.run(ws);
-                                return;
-                            }
-                            if (boundPort === null) {
-                                boundPort = port;
-                            }
-                            handleIncomingPayload(event.data);
                         };
 
                         ws.onclose = () => {
@@ -1195,9 +1207,9 @@
                             const wasBoundPort = boundPort === port;
                             if (wasBoundPort) {
                                 boundPort = null;
-                                win.__cbIsBound = false;
-                                win.__cbProjectName = 'IntelliJ';
-                                win.__cbCommands = [];
+                                state.isBound = false;
+                                state.projectName = 'IntelliJ';
+                                state.commands = [];
                             }
                             if (wasOpen || wasBoundPort) {
                                 updateStatusPill();
@@ -1220,20 +1232,20 @@
         // --- WEB UI: EVENT LISTENERS ---
 
         document.addEventListener('input', (e) => {
-            if (!win.__cbIsBridgeChat) return;
+            if (!state.isBridgeChat) return;
 
             const textarea = e.target;
             if (textarea === AIStudioDOM.Input.getPromptArea()) {
                 let val = textarea.value;
 
                 if (val.includes('<user_prompt mode="EDIT">')) {
-                    if (win.__cbCurrentMode !== 'EDIT') {
-                        win.__cbCurrentMode = 'EDIT';
+                    if (state.currentMode !== 'EDIT') {
+                        state.currentMode = 'EDIT';
                         AIStudioDOM.Injections.updateToggleStyles();
                     }
                 } else if (val.includes('<user_prompt mode="ASK">')) {
-                    if (win.__cbCurrentMode !== 'ASK') {
-                        win.__cbCurrentMode = 'ASK';
+                    if (state.currentMode !== 'ASK') {
+                        state.currentMode = 'ASK';
                         AIStudioDOM.Injections.updateToggleStyles();
                     }
                 } else {
@@ -1244,7 +1256,7 @@
                 let textBefore = val.substring(0, cursor);
                 let tokenMatch = textBefore.match(/(?:^|\s)(\/[a-zA-Z0-9_-]*)$/);
 
-                if (tokenMatch && win.__cbCommands && win.__cbCommands.length > 0) {
+                if (tokenMatch && state.commands.length > 0) {
                     let prefix = tokenMatch[1];
                     let beforeToken = textBefore.substring(0, textBefore.length - prefix.length);
                     let {remainingPrompt} = AIStudioDOM.Input.parseLeadingCommands(beforeToken);
@@ -1252,7 +1264,7 @@
                     if (remainingPrompt.length === 0) {
                         AIStudioDOM.Injections.activePrefix = prefix;
                         let search = prefix.substring(1).toLowerCase();
-                        AIStudioDOM.Injections.filteredCmds = win.__cbCommands.filter(c =>
+                        AIStudioDOM.Injections.filteredCmds = state.commands.filter(c =>
                             c.name.toLowerCase().startsWith(search)
                         );
                         if (AIStudioDOM.Injections.selectedIndex >= AIStudioDOM.Injections.filteredCmds.length) AIStudioDOM.Injections.selectedIndex = 0;
@@ -1275,7 +1287,7 @@
         }, true);
 
         document.addEventListener('keydown', (e) => {
-            if (!win.__cbIsBridgeChat) return;
+            if (!state.isBridgeChat) return;
 
             const textarea = e.target;
             if (textarea === AIStudioDOM.Input.getPromptArea()) {
@@ -1315,7 +1327,7 @@
         }, true);
 
         document.addEventListener('click', (e) => {
-            if (!win.__cbIsBridgeChat) return;
+            if (!state.isBridgeChat) return;
 
             const btn = e.target.closest('ms-run-button button');
             if (btn && !AIStudioDOM.Input.isGenerating()) {
@@ -1349,27 +1361,41 @@
             });
         }
 
-        async function autoSyncTurn(turnElement) {
-            if (!turnElement || !turnElement.isConnected || !win.__cbIsBound) return false;
-            syncedTurns.add(turnElement);
+        async function autoSyncTurn(turnElement, options = {}) {
+            const {
+                extractingToast = '⏳ Syncing to IDE...',
+                successToast = '✅ Generation Complete & Synced',
+                extractFailedToast = '⚠️ Generation Complete (Auto-sync failed)',
+                extractFailedColor = 'var(--color-v3-accent-1)',
+                deferWhenHidden = true
+            } = options;
+
             pendingAutoSendTurn = null;
+            if (!turnElement || !turnElement.isConnected || !state.isBound) {
+                clearIndefiniteToast();
+                return false;
+            }
+            syncedTurns.add(turnElement);
 
             turnElement.scrollIntoView({behavior: 'auto', block: 'end'});
-            showToast('⏳ Syncing to IDE...', 'var(--color-v3-accent-1)', 0);
+            showToast(extractingToast, 'var(--color-v3-accent-1)', 0);
 
             const text = await AIStudioDOM.Chat.extractViaNativeCopy(turnElement);
-            if (text) {
-                sendToIde(text);
-                showToast('✅ Generation Complete & Synced', 'var(--color-v3-accent-4)', 3000);
+            if (text && sendToIde(text)) {
+                showToast(successToast, 'var(--color-v3-accent-4)', 3000);
                 return true;
             }
+            if (text) {
+                clearIndefiniteToast();
+                return false;
+            }
 
-            if (document.visibilityState === 'hidden') {
+            if (deferWhenHidden && document.visibilityState === 'hidden') {
                 syncedTurns.delete(turnElement);
                 pendingAutoSendTurn = turnElement;
                 showToast('⏸️ Waiting for tab visibility to sync...', 'var(--color-v3-accent-1)', 0);
             } else {
-                showToast('⚠️ Generation Complete (Auto-sync failed)', 'var(--color-v3-accent-1)', 3000);
+                showToast(extractFailedToast, extractFailedColor, 3000);
             }
             return false;
         }
@@ -1438,20 +1464,13 @@
                         if (scrollBtn) scrollBtn.click();
 
                         if (isTurnReady) {
-                            syncedTurns.add(lastTurn);
-                            lastTurn.scrollIntoView({behavior: 'auto', block: 'end'});
-                            showToast(options.extractingToast, 'var(--color-v3-accent-1)', 0);
-                            const text = await AIStudioDOM.Chat.extractViaNativeCopy(lastTurn);
-                            if (text) {
-                                sendToIde(text);
-                                showToast(options.successToast, 'var(--color-v3-accent-4)', 3000);
-                            } else if (!options.onCleanup && document.visibilityState === 'hidden') {
-                                syncedTurns.delete(lastTurn);
-                                pendingAutoSendTurn = lastTurn;
-                                showToast('⏸️ Waiting for tab visibility to sync...', 'var(--color-v3-accent-1)', 0);
-                            } else {
-                                showToast(options.extractFailedToast, options.extractFailedColor || 'var(--color-v3-accent-1)', 3000);
-                            }
+                            await autoSyncTurn(lastTurn, {
+                                extractingToast: options.extractingToast,
+                                successToast: options.successToast,
+                                extractFailedToast: options.extractFailedToast,
+                                extractFailedColor: options.extractFailedColor,
+                                deferWhenHidden: !options.onCleanup
+                            });
                         } else {
                             showToast(options.stoppedToast, 'var(--color-v3-accent-1)', 3000);
                         }
@@ -1519,16 +1538,9 @@
 
         // --- IDE PAYLOAD HANDLER ---
 
-        async function handleIncomingPayload(payloadString) {
+        async function handleIncomingPayload(payloadObj) {
             if (isProcessing) return;
             isProcessing = true;
-
-            let payloadObj;
-            try {
-                payloadObj = JSON.parse(payloadString);
-            } catch (e) {
-                payloadObj = {text: payloadString, attachments: [], systemInstructions: ""};
-            }
 
             if (payloadObj.isCommit) {
                 handleCommitGeneration(payloadObj);
@@ -1538,7 +1550,7 @@
             if (payloadObj.text) {
                 const modeMatch = payloadObj.text.match(/<user_prompt mode="(ASK|EDIT)">/);
                 if (modeMatch) {
-                    win.__cbCurrentMode = modeMatch[1];
+                    state.currentMode = modeMatch[1];
                     AIStudioDOM.Injections.updateToggleStyles();
                 }
             }
@@ -1550,7 +1562,7 @@
             }
 
             if (payloadObj.attachments && payloadObj.attachments.length > 0) {
-                showToast(`📎 Attaching ${payloadObj.attachments.length} files...`, 'var(--color-v3-accent-1)', 0);
+                showToast(` Attaching ${payloadObj.attachments.length} files...`, 'var(--color-v3-accent-1)', 0);
                 const files = payloadObj.attachments.map(att => AIStudioDOM.Utils.base64ToFile(att.base64Data, att.mimeType, att.name));
                 AIStudioDOM.Utils.simulateFileDrop(files);
                 await new Promise(r => setTimeout(r, 1000));
@@ -1558,10 +1570,6 @@
 
             await submitAndMonitorGeneration(payloadObj.text, {
                 generatingToast: '⏳ AI is Generating...',
-                extractingToast: '⏳ Syncing to IDE...',
-                successToast: '✅ Generation Complete & Synced',
-                extractFailedToast: '⚠️ Generation Complete (Auto-sync failed)',
-                extractFailedColor: 'var(--color-v3-accent-1)',
                 stoppedToast: '⏹️ Generation Stopped'
             });
         }
