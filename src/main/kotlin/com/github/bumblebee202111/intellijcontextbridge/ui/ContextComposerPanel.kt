@@ -146,7 +146,15 @@ class ContextComposerPanel(private val project: Project) : Disposable {
     val content: JPanel = JPanel(BorderLayout())
 
     private var isUpdatingTabs = false
+    private var showSentFeedback = false
     private val NONE_TAB = BrowserTab("", "", "<None / Disconnected>")
+    private val sendFeedbackTimer = Timer(1500) {
+        showSentFeedback = false
+        updateSendButtonState()
+    }.apply { isRepeats = false }
+    private val copyFeedbackTimer = Timer(1500) {
+        copyButton.text = "Copy"
+    }.apply { isRepeats = false }
 
     init {
         Disposer.register(this, treeManager)
@@ -254,7 +262,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
             sendWsButton.text = "Disconnected"
             sendWsButton.isEnabled = false
         } else {
-            sendWsButton.text = "Send to AI Studio"
+            sendWsButton.text = if (showSentFeedback) "Sent!" else "Send to AI Studio"
             sendWsButton.isEnabled = !loadingIcon.isVisible
         }
     }
@@ -313,50 +321,47 @@ class ContextComposerPanel(private val project: Project) : Disposable {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
-        val isMultiline = trimmed.contains('\n')
         val editor = promptArea.editor
-        if (editor != null) {
-            val document = editor.document
-            val caretOffset = editor.caretModel.offset.coerceIn(0, document.textLength)
-            val existingText = document.text
-            val prefix = when {
-                caretOffset == 0 -> ""
-                isMultiline -> when {
-                    existingText.substring(0, caretOffset).endsWith("\n\n") -> ""
-                    existingText[caretOffset - 1] == '\n' -> "\n"
-                    else -> "\n\n"
-                }
-                existingText[caretOffset - 1].isWhitespace() -> ""
-                else -> " "
-            }
-            val suffix = when {
-                isMultiline -> if (caretOffset < document.textLength && existingText[caretOffset] == '\n') "\n" else "\n\n"
-                caretOffset < document.textLength && existingText[caretOffset].isWhitespace() -> ""
-                else -> " "
-            }
-            val insertion = "$prefix$trimmed$suffix"
+        val existingText = editor?.document?.text ?: promptArea.text
+        val caretOffset = editor?.caretModel?.offset?.coerceIn(0, existingText.length) ?: existingText.length
+        val before = existingText.substring(0, caretOffset)
+        val after = existingText.substring(caretOffset)
+        val insertion = formatPromptInsertion(before, trimmed, after)
 
+        if (editor != null) {
             WriteCommandAction.runWriteCommandAction(project) {
-                document.insertString(caretOffset, insertion)
+                editor.document.insertString(caretOffset, insertion)
             }
             editor.caretModel.moveToOffset(caretOffset + insertion.length)
             IdeFocusManager.getInstance(project).requestFocus(editor.contentComponent, true)
         } else {
-            val current = promptArea.text
-            val separator = when {
-                current.isEmpty() -> ""
-                isMultiline -> when {
-                    current.endsWith("\n\n") -> ""
-                    current.endsWith("\n") -> "\n"
-                    else -> "\n\n"
-                }
-                current.last().isWhitespace() -> ""
-                else -> " "
-            }
-            val trailing = if (isMultiline) "\n\n" else " "
-            promptArea.text = "$current$separator$trimmed$trailing"
+            promptArea.text = existingText + insertion
             IdeFocusManager.getInstance(project).requestFocus(promptArea, true)
         }
+    }
+
+    private fun formatPromptInsertion(before: String, trimmed: String, after: String): String {
+        val isMultiline = trimmed.contains('\n')
+        val prefix = when {
+            before.isEmpty() -> ""
+            isMultiline -> when {
+                before.endsWith("\n\n") -> ""
+                before.endsWith("\n") -> "\n"
+                else -> "\n\n"
+            }
+            before.last().isWhitespace() -> ""
+            else -> " "
+        }
+        val suffix = when {
+            isMultiline -> when {
+                after.startsWith("\n\n") -> ""
+                after.startsWith("\n") -> "\n"
+                else -> "\n\n"
+            }
+            after.firstOrNull()?.isWhitespace() == true -> ""
+            else -> " "
+        }
+        return "$prefix$trimmed$suffix"
     }
 
     private fun pasteResponseFromClipboard() {
@@ -710,9 +715,8 @@ class ContextComposerPanel(private val project: Project) : Disposable {
                     refreshUi()
 
                     if (isWsSend && bridgeSession.sendPayload(payloadObj)) {
-                        val originalText = sendWsButton.text
-                        sendWsButton.text = "Sent!"
-                        Timer(1500) { sendWsButton.text = originalText }.apply { isRepeats = false }.start()
+                        showSentFeedback = true
+                        sendFeedbackTimer.restart()
                     } else {
                         CopyPasteManager.getInstance().setContents(StringSelection(payloadObj.text))
                         if (payloadObj.attachments.isNotEmpty()) {
@@ -721,9 +725,8 @@ class ContextComposerPanel(private val project: Project) : Disposable {
                                 "Media Files Skipped"
                             )
                         }
-                        val originalText = copyButton.text
                         copyButton.text = "Copied!"
-                        Timer(1500) { copyButton.text = originalText }.apply { isRepeats = false }.start()
+                        copyFeedbackTimer.restart()
                     }
 
                     promptArea.text = ""
@@ -739,6 +742,10 @@ class ContextComposerPanel(private val project: Project) : Disposable {
     }
 
     private fun setGeneratingState(isGenerating: Boolean) {
+        if (isGenerating) {
+            showSentFeedback = false
+            sendFeedbackTimer.stop()
+        }
         loadingIcon.isVisible = isGenerating
         copyButton.isEnabled = !isGenerating
         updateSendButtonState()
@@ -749,6 +756,7 @@ class ContextComposerPanel(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
-        // Cleaned up via Disposer hierarchy
+        sendFeedbackTimer.stop()
+        copyFeedbackTimer.stop()
     }
 }
