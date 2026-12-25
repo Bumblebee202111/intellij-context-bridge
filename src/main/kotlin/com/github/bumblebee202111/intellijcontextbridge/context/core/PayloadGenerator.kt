@@ -2,6 +2,7 @@ package com.github.bumblebee202111.intellijcontextbridge.context.core
 
 import com.github.bumblebee202111.intellijcontextbridge.commands.CommandContextAction
 import com.github.bumblebee202111.intellijcontextbridge.commands.CommandRegistryService
+import com.github.bumblebee202111.intellijcontextbridge.state.ContentStamp
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextLevel
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
 import com.github.bumblebee202111.intellijcontextbridge.state.FileStateRecord
@@ -28,6 +29,10 @@ object PayloadGenerator {
         """(?:^|\s)@((?:[a-zA-Z]:[/\\])?[a-zA-Z0-9_./\$-]+)(?:#L(\d+)(?:-L?(\d+))?)?"""
     )
     private val VCS_DIFF_TOKEN_REGEX = Regex("(?<!`)\\{\\{vcs_diff\\}\\}(?!`)")
+
+    private const val HASH_EMPTY_DIR = "EMPTY_DIR"
+    private const val HASH_OMITTED_BINARY_SKELETON = "OMITTED_BINARY_SKELETON"
+    private const val HASH_OMITTED_NON_CODE_SKELETON = "OMITTED_NON_CODE_SKELETON"
 
     private object NeedsPsiCommit
 
@@ -77,19 +82,34 @@ object PayloadGenerator {
         }
     }
 
-    fun getFileHash(project: Project, contextState: ContextState, file: VirtualFile, level: ContextLevel): String {
-        ProgressManager.checkCanceled()
-        if (file.isDirectory) return "EMPTY_DIR"
-        val stamp = contextState.getContentStamp(file, level)
+    private fun computeFastHash(
+        contextState: ContextState,
+        file: VirtualFile,
+        level: ContextLevel,
+        isText: Boolean,
+        stamp: ContentStamp
+    ): String? {
+        if (file.isDirectory) return HASH_EMPTY_DIR
         contextState.getCachedHash(file, level, stamp)?.let { return it }
-
-        return if (ContextCapabilityUtil.isTextFile(file)) {
-            val extractedText = extractTextContent(project, file, level) ?: "OMITTED_NON_CODE_SKELETON"
-            contextState.cacheContentHash(file, level, extractedText, stamp)
-        } else if (level == ContextLevel.COMPLETE) {
-            contextState.cacheContentHash(file, level, "${file.modificationStamp}_${file.length}", stamp)
+        if (isText) return null
+        return if (level == ContextLevel.COMPLETE) {
+            contextState.cacheHash(file, level, "${file.modificationStamp}_${file.length}", stamp)
         } else {
-            contextState.cacheHash(file, level, "OMITTED_BINARY_SKELETON", stamp)
+            contextState.cacheHash(file, level, HASH_OMITTED_BINARY_SKELETON, stamp)
+        }
+    }
+
+    private fun getFileHash(project: Project, contextState: ContextState, file: VirtualFile, level: ContextLevel): String {
+        ProgressManager.checkCanceled()
+        val isText = !file.isDirectory && ContextCapabilityUtil.isTextFile(file)
+        val stamp = contextState.getContentStamp(file, level)
+        computeFastHash(contextState, file, level, isText, stamp)?.let { return it }
+
+        val extractedText = extractTextContent(project, file, level)
+        return if (extractedText != null) {
+            contextState.cacheContentHash(file, level, extractedText, stamp)
+        } else {
+            contextState.cacheHash(file, level, HASH_OMITTED_NON_CODE_SKELETON, stamp)
         }
     }
 
@@ -289,7 +309,8 @@ object PayloadGenerator {
                 val extension = file.extension?.lowercase() ?: ""
                 val rangeLabel = if (startLine == endLine) "L$startLine" else "L$startLine-$endLine"
                 val fence = fenceFor(slice)
-                "### `$relativePath` ($rangeLabel)\n$fence${getMarkdownLang(extension)}\n$slice\n$fence\n"
+                val lang = ContextCapabilityUtil.getMarkdownLang(extension)
+                "### `$relativePath` ($rangeLabel)\n$fence$lang\n$slice\n$fence\n"
             }
             if (rendered != null) {
                 focusedSelectionSections.add(rendered)
@@ -376,48 +397,44 @@ object PayloadGenerator {
         val extension = file.extension?.lowercase() ?: ""
         val isText = !file.isDirectory && ContextCapabilityUtil.isTextFile(file)
 
+        fun isUnchanged(hash: String): Boolean {
+            return previousRecord?.level == level && previousRecord.hash == hash
+        }
+
         return try {
-            if (file.isDirectory) {
-                val currentHash = "EMPTY_DIR"
-                val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
-                val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
+            val stamp = contextState.getContentStamp(file, level)
+            val fastHash = computeFastHash(contextState, file, level, isText, stamp)
+
+            if (fastHash != null && isUnchanged(fastHash)) {
                 return ProcessedFileEntry(
                     relativePath = relativePath,
-                    record = record,
-                    rendered = if (isDeduped) null else RenderedFileEntry.Manifest("- `$relativePath/` (Empty Directory)")
+                    record = FileStateRecord(level, fastHash, wasDeduped = true),
+                    rendered = null
+                )
+            }
+
+            if (file.isDirectory) {
+                return ProcessedFileEntry(
+                    relativePath = relativePath,
+                    record = FileStateRecord(level, fastHash!!, wasDeduped = false),
+                    rendered = RenderedFileEntry.Manifest("- `$relativePath/` (Empty Directory)")
                 )
             }
 
             if (!isText) {
-                val currentHash = getFileHash(project, contextState, file, level)
-                val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
-                val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
-                if (isDeduped) {
-                    return ProcessedFileEntry(relativePath, record, rendered = null)
-                }
-
+                val record = FileStateRecord(level, fastHash!!, wasDeduped = false)
                 val mime = ContextCapabilityUtil.getMediaMimeType(extension)
                 return if (level == ContextLevel.COMPLETE && mime != null) {
-                    try {
-                        val bytes = file.contentsToByteArray()
-                        val base64 = Base64.getEncoder().encodeToString(bytes)
-                        ProcessedFileEntry(
-                            relativePath = relativePath,
-                            record = record,
-                            rendered = RenderedFileEntry.Section(
-                                markdown = "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n",
-                                attachment = AiAttachment(file.name, mime, base64)
-                            )
+                    val bytes = file.contentsToByteArray()
+                    val base64 = Base64.getEncoder().encodeToString(bytes)
+                    ProcessedFileEntry(
+                        relativePath = relativePath,
+                        record = record,
+                        rendered = RenderedFileEntry.Section(
+                            markdown = "### 🖼️ `$relativePath` (Attached Media)\n*(This file has been attached to the prompt natively)*\n",
+                            attachment = AiAttachment(file.name, mime, base64)
                         )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        ProcessedFileEntry(
-                            relativePath = relativePath,
-                            record = null,
-                            rendered = RenderedFileEntry.Section("### ❌ `$relativePath` (Error reading file: ${e.message})\n")
-                        )
-                    }
+                    )
                 } else if (mime != null) {
                     ProcessedFileEntry(relativePath, record, RenderedFileEntry.Manifest("- `$relativePath` (Skeleton Media)"))
                 } else {
@@ -425,51 +442,46 @@ object PayloadGenerator {
                 }
             }
 
-            val stamp = contextState.getContentStamp(file, level)
-            val cachedHash = contextState.getCachedHash(file, level, stamp)
-            if (cachedHash != null && previousRecord?.level == level && previousRecord.hash == cachedHash) {
+            val extractedText = extractTextContent(project, file, level)
+            val currentHash = fastHash ?: if (extractedText != null) {
+                contextState.cacheContentHash(file, level, extractedText, stamp)
+            } else {
+                contextState.cacheHash(file, level, HASH_OMITTED_NON_CODE_SKELETON, stamp)
+            }
+            if (fastHash == null && isUnchanged(currentHash)) {
                 return ProcessedFileEntry(
                     relativePath = relativePath,
-                    record = FileStateRecord(level, cachedHash, wasDeduped = true),
+                    record = FileStateRecord(level, currentHash, wasDeduped = true),
                     rendered = null
                 )
             }
 
-            val extractedText = extractTextContent(project, file, level)
-            val currentHash = contextState.cacheContentHash(
-                file = file,
-                level = level,
-                content = extractedText ?: "OMITTED_NON_CODE_SKELETON",
-                stamp = stamp
-            )
-            val isDeduped = previousRecord?.level == level && previousRecord.hash == currentHash
-            val record = FileStateRecord(level, currentHash, wasDeduped = isDeduped)
-            if (isDeduped) {
-                return ProcessedFileEntry(relativePath, record, rendered = null)
-            }
-
-            val rendered = if (level != ContextLevel.COMPLETE && extractedText == null) {
+            val record = FileStateRecord(level, currentHash, wasDeduped = false)
+            val rendered = if (extractedText == null) {
                 RenderedFileEntry.Manifest("- `$relativePath` (Skeleton)")
-            } else if (extractedText != null) {
+            } else {
                 val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
                 val fence = fenceFor(extractedText)
+                val lang = ContextCapabilityUtil.getMarkdownLang(extension)
                 RenderedFileEntry.Section(
-                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n$fence${getMarkdownLang(extension)}\n$extractedText\n$fence\n"
+                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n$fence$lang\n$extractedText\n$fence\n"
                 )
-            } else {
-                null
             }
             ProcessedFileEntry(relativePath, record, rendered)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
+            val errorSection = if (!isText) {
+                "### ❌ `$relativePath` (Error reading file: ${e.message})\n"
+            } else {
+                val levelTag = if (level == ContextLevel.COMPLETE) "" else " (Skeleton)"
+                val lang = ContextCapabilityUtil.getMarkdownLang(extension)
+                "### \uD83D\uDCC4 `$relativePath`$levelTag\n```$lang\n// Error reading file: ${e.message}\n```\n"
+            }
             ProcessedFileEntry(
                 relativePath = relativePath,
                 record = null,
-                rendered = RenderedFileEntry.Section(
-                    "### \uD83D\uDCC4 `$relativePath`$levelTag\n```${getMarkdownLang(extension)}\n// Error reading file: ${e.message}\n```\n"
-                )
+                rendered = RenderedFileEntry.Section(errorSection)
             )
         }
     }
@@ -497,47 +509,5 @@ object PayloadGenerator {
             }
         }
         return "`".repeat(maxOf(3, maxRun + 1))
-    }
-
-    internal fun getMarkdownLang(extension: String): String {
-        return when (extension) {
-            "kt", "kts" -> "kotlin"
-            "java" -> "java"
-            "xml", "svg" -> "xml"
-            "json", "jsonc" -> "json"
-            "md", "markdown" -> "markdown"
-            "gradle", "groovy" -> "groovy"
-            "yaml", "yml" -> "yaml"
-            "toml" -> "toml"
-            "ini", "cfg", "conf", "properties" -> "properties"
-            "sh", "bash", "zsh" -> "bash"
-            "bat", "cmd" -> "bat"
-            "ps1" -> "powershell"
-            "py" -> "python"
-            "js", "mjs", "cjs" -> "javascript"
-            "jsx" -> "jsx"
-            "ts", "mts", "cts" -> "typescript"
-            "tsx" -> "tsx"
-            "vue" -> "vue"
-            "html", "htm" -> "html"
-            "css" -> "css"
-            "scss" -> "scss"
-            "sass" -> "sass"
-            "less" -> "less"
-            "sql" -> "sql"
-            "rs" -> "rust"
-            "go" -> "go"
-            "swift" -> "swift"
-            "dart" -> "dart"
-            "c", "h" -> "c"
-            "cpp", "cc", "cxx", "hpp", "hh" -> "cpp"
-            "cs" -> "csharp"
-            "rb" -> "ruby"
-            "php" -> "php"
-            "graphql", "gql" -> "graphql"
-            "proto" -> "protobuf"
-            "dockerfile" -> "dockerfile"
-            else -> ""
-        }
     }
 }

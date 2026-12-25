@@ -2,6 +2,7 @@ package com.github.bumblebee202111.intellijcontextbridge.ui
 
 import com.github.bumblebee202111.intellijcontextbridge.context.core.PayloadGenerator
 import com.github.bumblebee202111.intellijcontextbridge.state.ContextState
+import com.github.bumblebee202111.intellijcontextbridge.utils.ContextCapabilityUtil
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
@@ -139,7 +140,7 @@ class AddSelectionToContextBridgeAction : DumbAwareAction() {
         val displayPath = vf?.let {
             if (it.isInLocalFileSystem) contextState.getRelativePath(it) else it.name
         }
-        val lang = PayloadGenerator.getMarkdownLang(vf?.extension?.lowercase() ?: "")
+        val lang = ContextCapabilityUtil.getMarkdownLang(vf?.extension ?: "")
 
         return carets.mapNotNull { caret ->
             val selected = caret.selectedText?.trimEnd('\r', '\n') ?: return@mapNotNull null
